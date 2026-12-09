@@ -14,8 +14,8 @@ class AppSettings(BaseSettings):
         extra="ignore"
     )
 
-    # 기본 환경 정보
-    app_env: str = Field(default="development", alias="APP_ENV")
+    # 기본 환경 정보 (P1-11: 미설정 시 fail-safe로 production 적용)
+    app_env: str = Field(default="production", alias="APP_ENV")
     cors_origins: str = Field(default="*", alias="CORS_ORIGINS")
     
     # AI 모델 설정

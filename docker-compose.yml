@@ -10,12 +10,12 @@ services:
     image: redis:7-alpine
     container_name: studyguide-redis
     restart: unless-stopped
-    ports:
-      - "6379:6379"
+    # P0-06: 외부 호스트 포트(6379) 바인딩 제거 — 내부 Docker 네트워크 통신 및 비밀번호 인증 강제
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-change_this_redis_password}"]
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-change_this_redis_password}", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -35,9 +35,9 @@ services:
     env_file:
       - backend/.env
     environment:
-      - REDIS_URL=redis://redis:6379/0
-      - CELERY_BROKER_URL=redis://redis:6379/0
-      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-change_this_redis_password}@redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:-change_this_redis_password}@redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:-change_this_redis_password}@redis:6379/0
       - SELECTED_GEMINI_VERSION=gemini-3.5-flash-lite
       - APP_ENV=production
     volumes:
@@ -63,9 +63,9 @@ services:
     env_file:
       - backend/.env
     environment:
-      - REDIS_URL=redis://redis:6379/0
-      - CELERY_BROKER_URL=redis://redis:6379/0
-      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-change_this_redis_password}@redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:-change_this_redis_password}@redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:-change_this_redis_password}@redis:6379/0
       - SELECTED_GEMINI_VERSION=gemini-3.5-flash-lite
       - APP_ENV=production
     volumes:

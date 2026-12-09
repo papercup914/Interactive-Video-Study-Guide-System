@@ -37,13 +37,13 @@ class TestAdminCPlan(unittest.TestCase):
 
     def test_job_lifecycle_and_admin_actions(self):
         """Job 생성 -> 실패 상태 전환 -> 관리자 목록 조회 -> 재시도 -> 삭제 검증"""
-        # 1. Job 생성
-        create_job(self.test_job_id, user_id=self.test_user_id)
-        with SessionLocal() as db:
-            j = db.query(Job).filter(Job.id == self.test_job_id).first()
-            j.url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-            j.title = "Rick Astley - Never Gonna Give You Up"
-            db.commit()
+        # 1. Job 생성 (P1-03: create_job 시점에 url과 요청 파라미터를 바로 저장)
+        create_job(
+            self.test_job_id,
+            user_id=self.test_user_id,
+            url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            request_payload={"length_preset": "표준 요약", "analogy_preset": "기본"},
+        )
 
         # 2. fail_job 호출
         fail_job(self.test_job_id, "Test timeout error in LLM")
@@ -96,17 +96,31 @@ class TestAdminCPlan(unittest.TestCase):
         self.assertEqual(count_again, 1)
 
     def test_admin_api_secret_check(self):
-        """관리자 시크릿 키 검증 엔드포인트 테스트"""
+        """관리자 시크릿 키 검증 엔드포인트 테스트 (fail-closed 포함)"""
         from backend.routers.admin import check_admin_secret
         from fastapi import HTTPException
 
-        # 유효하지 않은 키
-        with self.assertRaises(HTTPException):
-            check_admin_secret("invalid-secret-key")
+        prev = os.environ.get("ADMIN_SECRET_KEY")
+        try:
+            # 1. ADMIN_SECRET_KEY 미설정 시 503 fail-closed
+            os.environ.pop("ADMIN_SECRET_KEY", None)
+            with self.assertRaises(HTTPException) as ctx_503:
+                check_admin_secret("any-key")
+            self.assertEqual(ctx_503.exception.status_code, 503)
 
-        # 올바른 기본 키
-        expected = os.getenv("ADMIN_SECRET_KEY", "studyguide-admin-2026").strip()
-        self.assertTrue(check_admin_secret(expected))
+            # 2. 키 설정 후 유효하지 않은 키 -> 401
+            os.environ["ADMIN_SECRET_KEY"] = "test-admin-secret-999"
+            with self.assertRaises(HTTPException) as ctx_401:
+                check_admin_secret("invalid-secret-key")
+            self.assertEqual(ctx_401.exception.status_code, 401)
+
+            # 3. 올바른 키 -> True
+            self.assertTrue(check_admin_secret("test-admin-secret-999"))
+        finally:
+            if prev is None:
+                os.environ.pop("ADMIN_SECRET_KEY", None)
+            else:
+                os.environ["ADMIN_SECRET_KEY"] = prev
 
 if __name__ == "__main__":
     unittest.main()

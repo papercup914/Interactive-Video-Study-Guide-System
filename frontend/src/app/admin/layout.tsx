@@ -88,25 +88,13 @@ export default function AdminLayout({
             localStorage.removeItem("admin_secret_key");
           }
         }
+      } else if (res.status === 503) {
+        setErrorMsg("서버에 관리자 인증 키(ADMIN_SECRET_KEY)가 설정되지 않았습니다.");
       } else {
-        // 서버 응답 오류인 경우에도 로컬 안전키와 기본 일치 검사 폴백
-        if (keyToVerify === "studyguide-admin-2026") {
-          setAdminSecret(keyToVerify);
-          setIsAuthorized(true);
-          localStorage.setItem("admin_secret_key", keyToVerify);
-        } else {
-          setErrorMsg("관리자 인증에 실패했습니다.");
-        }
+        setErrorMsg("관리자 인증에 실패했습니다.");
       }
-    } catch (err: any) {
-      // 오프라인이거나 개발 모드일 때 안전 폴백
-      if (keyToVerify === "studyguide-admin-2026") {
-        setAdminSecret(keyToVerify);
-        setIsAuthorized(true);
-        localStorage.setItem("admin_secret_key", keyToVerify);
-      } else {
-        setErrorMsg("인증 서버 통신 실패 또는 잘못된 패스코드입니다.");
-      }
+    } catch (err: unknown) {
+      setErrorMsg("인증 서버와 통신할 수 없습니다. 잠시 후 다시 시도해주세요.");
     } finally {
       setIsVerifying(false);
       setLoading(false);
@@ -308,7 +296,7 @@ export default function AdminLayout({
 
               <div className="mt-6 pt-4 border-t border-slate-800/80 text-center">
                 <p className="text-[11px] text-slate-500">
-                  💡 기본 패스코드: <code className="text-slate-400 font-mono bg-slate-800 px-1 py-0.5 rounded">studyguide-admin-2026</code>
+                  서버 환경 변수(<code className="text-slate-400 font-mono bg-slate-800 px-1 py-0.5 rounded">ADMIN_SECRET_KEY</code>)에 설정된 관리자 패스코드를 입력하세요.
                 </p>
                 <div className="mt-3">
                   <Link

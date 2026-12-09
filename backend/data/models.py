@@ -14,8 +14,10 @@ class Job(Base):
     document = Column(Text, nullable=True) # JSON string
     url = Column(String, nullable=True)
     title = Column(String, nullable=True)
+    request_payload = Column(Text, nullable=True) # JSON string (BYOK 키 제외)
     error = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), server_default=func.now(), onupdate=lambda: datetime.now(timezone.utc))
     
 class JobCheckpoint(Base):
     __tablename__ = "job_checkpoints"
@@ -44,6 +46,7 @@ class StudyGuide(Base):
     analogy_preset = Column(String, nullable=True)
     video_duration = Column(String, nullable=True)
     notes = Column(Text, nullable=True, default="[]") # JSON string
+    chapter_metadata = Column(Text, nullable=True) # JSON string (챕터별 status: ok|fallback 메타데이터)
 
 class UserUsage(Base):
     __tablename__ = "user_usages"

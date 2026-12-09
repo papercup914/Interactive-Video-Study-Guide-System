@@ -1,6 +1,6 @@
 # Interactive Video Study Guide System - 인수인계서 (Handover)
 
-> **최종 갱신 일시**: 2026-09-15 (09:25 KST)  
+> **최종 갱신 일시**: 2026-12-10 (05:22 KST)  
 > **작성자**: Antigravity (AI Pair Programming Assistant)  
 > **문서 목적**: 다음 세션 작업자 및 사용자를 위한 프로젝트 현황, 아키텍처, 최근 해결된 버그 히스토리 및 운영 배포 인수인계
 
@@ -35,6 +35,71 @@ Interactive Video Study Guide System은 유튜브 영상 또는 웹 문서를 �
 ---
 
 ## 2. 최근 주요 작업 및 버그 픽스 히스토리
+
+### 2.11 [종합 보안·안정화·고도화] Claude 검수 보고서(`CLAUDE_REVIEW_RESULT.md`) §5.1 ~ §5.3 전수 반영 (2026-12-10)
+* **배경**: 중립적 검수 의뢰서(`CLAUDE_REVIEW_BRIEF.md`)를 기반으로 Claude Code 종합 검수(`CLAUDE_REVIEW_RESULT.md`, P0 6건 / P1 13건 / P2 8건, 동적 검증 V1~V14)를 수행하고, 도출된 로드맵(§5.1 즉시 조치, §5.2 단기 안정화, §5.3 중기 고도화)을 순차 반영.
+* **§5.1 즉시 조치 (보안·데이터 무결성·장애 해소)**:
+  1. **테스트 DB 격리 가드 (`P0-05`)**: `tests/conftest.py` 신설. `pytest` 수집 전 임시 SQLite로 `DATABASE_URL`을 선점하고, 외부 `postgres://`·`postgresql://` 감지 시 즉시 `pytest.exit` 차단 확인 (Exit code 4).
+  2. **관리자 인증 fail-closed (`P0-02`)**: `backend/routers/admin.py`, `frontend/src/app/admin/layout.tsx`, `frontend/src/utils/supabase/middleware.ts`에서 하드코딩 기본 패스코드 및 프론트 로컬 폴백 비교 제거. `ADMIN_SECRET_KEY` 미설정 시 `503` 반환, `hmac.compare_digest` 적용.
+  3. **무인증 고비용 API 및 시크릿 유출 차단 (`P0-03`)**: `/api/admin/health`, `/api/admin/batch/*`에 `Depends(check_admin_secret)` 적용. 요청 본문의 임의 `remote_url`/`sync_key` 무시(`sync_service.py`에서 서버 `PROD_BACKEND_URL`만 허용). `/api/discussion/chat`, `/api/guide/ask`에 `Depends(get_current_user)` 적용.
+  4. **BYOK 서버 키 유출 및 SSRF 차단 (`P0-04`)**: `backend/services/llm/clients.py`에 `validate_custom_base_url()` 신설 및 `guide.py` `/start` 사전 검증 적용. `custom_api_key` 없는 `custom_base_url` 단독 입력 차단(`400`), `https` 강제 및 `localhost`·사설/루프백/링크로컬 IP 대역 차단.
+  5. **가이드·Job IDOR 차단 (`P0-01`)**: `guide.py`(`/status`, `/result`, `PUT /update`, `DELETE`, `POST /cancel`)에 `Depends(get_current_user)` 및 소유자 검증(불일치 시 `404`) 적용. 익명 `/history` 빈 배열 반환, 로그인 시 본인 소유만 조회.
+  6. **Redis 외부 포트 비공개 및 문구 정정 (`P0-06`)**: `docker-compose.yml`에서 Redis `6379:6379` 포트 바인딩 제거 및 `--requirepass` 적용. `frontend/src/app/page.tsx` BYOK 보안 안내 문구 사실에 맞게 수정.
+  7. **누락 임포트 및 예외 처리 (`P1-01`, `P1-02`)**: `backend/services/tasks.py`에 `import traceback` 추가 및 `fail_job` 이중 보호. `backend/routers/guide.py`에 `get_study_guide` 상단 임포트 추가 및 `/presets` 오류 시 `500` 반환.
+* **§5.2 단기 안정화 (동시성·품질·프론트 연동·CI)**:
+  1. **Job 재시도 정상화 (`P1-03`)**: `Job.request_payload`(BYOK 키 제외) 및 생성 시점 `url` 영속화. `retry_job()`에서 URL 검증을 상태 변경보다 선행(`ValueError` → `400`, `failed` 유지), 원 프리셋 복원 및 공용 `dispatch_guide_job()` 사용.
+  2. **고아 Job Reaper 및 폴링 상한 (`P1-04`)**: `Job.updated_at` heartbeat 갱신 및 `main.py` 백그라운드 `reap_stale_jobs(15)` 주기 실행. `TaskContext.tsx`에 최대 15분 / 연속 오류 15회 폴링 상한 추가.
+  3. **이벤트 루프 블로킹 해소 (`P1-05`)**: `discussion.py` 동기 Gemini 호출 `asyncio.to_thread` 전환, Celery 워커 생존 상태 10초 TTL 캐시, `/check` DB 조회 비동기화, `/admin/overview` `def` 전환.
+  4. **정제기 문장 보호 (`P1-07`)**: `validators.py` `sanitize_chapter_narrative()`의 인사말·예고 문장 정제를 한 문장 단위(`[^.!?\n]*`)로 제한하고 문단 첫머리 주어 절단(구 5단계) 제거.
+  5. **폴백 메타데이터 및 캐시 금지 (`P1-08`)**: 휴리스틱/합성 폴백 챕터 및 휴리스틱 목차의 디스크 캐시 저장 금지. `StudyGuide.chapter_metadata`에 챕터별 `status: "ok" | "fallback"` 저장.
+  6. **쿼터 원자화 및 fail-safe (`P1-11`)**: `check_and_increment_quota`를 조건부 `UPDATE(count < max)` + 스레드 락으로 원자화(동시 10요청 시 3건만 허용), 익명 버킷 IP 단위 분리(`anon:<ip>`), `AppSettings.app_env` 기본값 `"production"` 적용.
+  7. **프론트 공통 `apiFetch()` (`P1-13`)**: `frontend/src/lib/apiClient.ts` 신설로 모든 `/api/guide/*`·`/api/discussion/*` 호출에 Supabase Bearer 토큰 일괄 첨부, `MDXDiscussion.tsx` 상대 경로 `/api/discussion/chat` 전환.
+  8. **GitHub Actions CI 추가 (`P2-06`)**: `.github/workflows/backend-ci.yml`(`pytest tests`) 및 `.github/workflows/frontend-ci.yml`(`tsc --noEmit`, `eslint`, `next build`) 신설.
+* **§5.3 중기 고도화 (평가·근거·정리)**:
+  1. **반복률 검사 및 근거 중첩률 (`P1-06`)**: `validators.py`에 저엔트로피·반복 텍스트 거부 로직 및 `measure_source_grounding()` 추가.
+  2. **공식 챕터 타임스탬프 슬라이싱 (`P2-04`)**: `chapter.py`에 `slice_transcript_by_timestamps()` 신설, `tasks.py`에서 `[start_time, next_start_time)` 구간 전달.
+  3. **캐시 키 버전화 (`P2-03`)**: 챕터/목차 캐시 키에 `PROMPT_VERSION("v2.1")`, 활성 모델, `raw_title`, 페르소나 반영.
+  4. **문서 입력 모드 명세 확정 (`P1-10`)**: `tasks.py`에서 PDF/웹 문서 입력 시 `"문서 원본 번역"` 강제 전환 제거(명시 선택 시에만 번역 모드).
+  5. **설정 실연결 및 헬스 실집계 (`P1-12`)**: `pipeline_config`의 `min_chars`·`min_narrative_chars`를 챕터 검증에 연결, `/api/admin/health`에서 `is_mock` 및 목업 수치 제거 후 실제 DB 집계·최근 실패 로그 반환으로 전환.
+  6. **파인만 평가 API 및 위젯 연동 (`P1-13`)**: `POST /api/discussion/feynman/evaluate` 신설(Gemini JSON 스키마 `FeynmanVerdict`) 및 `MDXFeynman.tsx` 실제 API 연동·구조화 피드백 렌더링.
+  7. **업로드 보안·에러 정제·죽은 코드 정리 (`P2-01`, `P2-02`, `P2-05`)**: 업로드 허용 확장자(`.pdf`, `.txt`, `.md`)·20MB 상한·UUID 파일명 및 `tasks.py` `finally` 임시 파일 삭제, `/status` 에러 첫 줄 요약만 반환, `last_error.txt` 제거, JWT 오류 상세 비노출, 죽은 파일 `backend/services/llm.py` 삭제, 루트 임시 파일 38개 `.archive/cleanup_20261210/` 이동, `.pyc` 8개 Git 추적 해제.
+* **검증 결과 (`[확인함]`)**:
+  * 백엔드 전체 테스트 (`pytest tests -v`, 격리 SQLite): **69 passed, 0 failed** (Exit code 0, 신규 [test_security_and_stability_regression.py](file:///i:/Interactive%20Video%20Study%20Guide%20System/tests/test_security_and_stability_regression.py) 18건 포함).
+  * PostgreSQL 차단 가드 (`DATABASE_URL="postgresql://..." pytest tests -q`): 즉시 차단 종료 확인 (Exit code 4).
+  * 프론트엔드 타입 검사 (`cd frontend && npx tsc --noEmit`): **에러 0건** (Exit code 0).
+
+### 2.9 [개선] 가이드 생성 플로팅 위젯 내 완료 소요 시간 표시 기능 추가
+* **배경 및 요구사항**: 사용자가 가이드 생성이 완료된 후 최종적으로 얼마의 시간이 소요되었는지 직관적으로 인지할 수 있도록 위젯 개선.
+* **구현 내용**:
+  1. **백엔드 (`backend/routers/guide.py`)**:
+     - `GET /api/guide/status/{job_id}` 호출 시 작업이 완료(`completed`)된 경우 DB의 실제 생성 시간(`generation_time_sec`)을 함께 반환하도록 보강.
+  2. **프론트엔드 Context (`TaskContext.tsx`)**:
+     - `generationTimeSec` 상태를 신설하여 폴링 완료 시 서버 실측치 또는 클라이언트 경과 시간(`elapsedSeconds`)을 유지하도록 확장.
+  3. **플로팅 위젯 UI (`TaskWidget.tsx`)**:
+     - **한국어 시간 변환기 (`formatDurationKorean`)** 신설 (예: `1분 35초`, `48초`).
+     - **헤더 배지**: 완료 시 에메랄드 뱃지로 `[Clock] 1분 35초 소요` 표시.
+     - **접힌 서브텍스트**: `총 1분 35초 소요 · 학습 가이드 완성` 표시.
+     - **펼친 뷰 (Expanded)**: 상단에 `학습 가이드 생성 완료 (총 1분 35초 소요)` 축하 요약 카드 렌더링 및 4단계 스텝 목록 우측에 완료 시간 표시.
+  4. **검증**: `npm run build` 프로덕션 빌드 100% 무결점 통과 완료.
+
+### 2.8 [P0 버그 픽스] 로컬 환경 무료 쿼터 3회 차단(429) 및 백엔드 미반영 해결
+* **문제**: 로컬 테스트 환경(`localhost:3000`)에서 가이드 생성 시 `"⚠️ 생성 한도 초과: 오늘 무료 생성 한도(3회)를 모두 소진하셨습니다"` 알림창이 발생하며 생성이 차단됨.
+* **원인**:
+  1. 백엔드 프로세스가 5시간 전(17:51)에 구버전으로 시작된 상태에서 메모리에 상주(`PID 25792 / 17516`), `--reload` 미적용으로 인해 신규 로컬 쿼터 무제한 해제 로직(`backend/routers/guide.py`)이 로드되지 않았음.
+  2. 구버전 백엔드가 `/api/guide/quota` 및 `/api/guide/start` 호출 시 Neon PostgreSQL의 일일 사용량(3회)을 그대로 검사하여 `HTTP 429` 반환.
+* **해결**:
+  1. 구버전 백엔드 프로세스 완전 종료 후 `python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload`로 백엔드 최신 리로드 기동.
+  2. 로컬 개발 환경(`APP_ENV=development`)에서 `/api/guide/quota` 조회 시 `{ used: 0, max: 9999, remaining: 9999, is_unlimited: true }` 반환 및 `/api/guide/start` 요청 시 쿼터 차단 없이 무제한 즉시 생성 확인.
+  3. 실시간 4단계 프로그레스 체크리스트 및 챕터별 세부 진행률(`progress_detail`)이 정상 파이프라인으로 전송되는 것 최종 검증.
+
+### 2.5 [P0 버그 픽스] 로컬 환경 Celery 워커 미구동 시 가이드 생성 무한 정체(`pending`) 해결 (자동 감지 Dual Dispatch)
+* **문제**: 로컬 테스트 환경에서 개발자가 FastAPI 백엔드(`uvicorn`)만 실행하고 Celery Worker를 실행하지 않은 경우, `start_guide_generation`이 작업을 무조건 `celery_generate_guide_task.delay()`로만 발행하여 큐(Upstash Redis)에만 쌓이고 소비자가 없어 수 시간 동안 `pending`("진행 중..") 상태로 멈추는 치명적 이슈 발생.
+* **해결**:
+  1. `backend/routers/guide.py`: 활성 Celery Worker 존재 여부를 0.8초 타임아웃으로 빠른 핑/인스펙트 수행.
+  2. Celery Worker가 온라인이면 기존대로 Celery 분산 처리.
+  3. Worker가 오프라인이거나, 로컬 개발 환경(`APP_ENV=development`), 또는 Redis 연결 실패 시 **자동으로 `_run_guide_task_in_local_thread` (FastAPI 백그라운드 데몬 스레드)로 Fallback 실행**하도록 Dual Dispatch 아키텍처 구축.
+  4. 개발자가 로컬에서 Celery Worker나 Redis를 띄우지 않고 `uvicorn` 단독 실행만으로도 즉시 1~2분 만에 가이드 생성이 완벽히 완료되도록 조치.
+  5. 정체되었던 과거 Hung 잡(`job_a9d8c9331cfd4e8ca6e05090fd1bee99`) 정리 및 Notion 버그 리포트 등록 완료.
 
 ### 2.1 [공식 문서화] 유튜브 영상 기반 AI 학습 가이드 생성 파이프라인 & 프롬프트 총괄 명세서
 * **내용**: 원활한 유지보수 및 확장을 위해, 원본 유튜브 영상을 학습 가이드로 생성하는 100% 모든 메커니즘, 관련된 17개 코드 파일 위치 및 역할, 모든 프롬프트 원문 전문, 5단계 자막 수집 및 장애 대응 안전망을 집대성하여 Notion 공식 문서로 발행.
@@ -158,6 +223,26 @@ Interactive Video Study Guide System은 유튜브 영상 또는 웹 문서를 �
   * 기존 관리자 테스트 `tests/test_admin_c_plan.py` 회귀 테스트 통과 (Exit code 0).
   * Next.js 프로덕션 빌드 (`npm run build`) 무결점 성공 (Exit code 0).
 
+### 2.10 [Phase 1 완수] 목차 비상 안전망 도메인 서술식 개편 및 기계적 주어 반복 완전 해소
+* **배경 및 목적**:
+  * AI 목차 추출 실패 시 호출되는 비상 안전망(`outline.py`)이 `"도입: 왜 지금 이 주제에 주목해야 하는가?"`처럼 구체적 대상 없는 맹탕 질문형 챕터명을 생성하고, 챕터 본문 및 비상 Fallback 템플릿(`chapter.py`)에서 챕터 제목을 그대로 주어에 대입(`{clean_t}의...`, `{clean_t}은...`)하여 부자연스러운 문장이 반복 양산되던 문제 해결.
+* **구현 내용**:
+  1. **시스템 프롬프트 가드레일 추가 (`backend/prompts/chapter_guide.py`)**:
+     * `[🚨 초강력 절대 준수 4: 기계적 3인칭 주어 및 관찰자 메타 발화 완전 영구 금지]` 신설 ("이 영상은", "화자는", "강연자는", "본 챕터에서는" 등 관찰자 시점 메타 발화 원천 금지, 교과서/전문서적 스타일의 직접 지식 전달형 서술 강제).
+  2. **도메인 맞춤형 서술식 목차 안전망 (`backend/services/llm/outline.py`)**:
+     * 모듈 레벨 함수 `build_heuristic_sections` 구축. 영상 원제에서 무의미한 에피소드 표기(`[EP.12]`, 채널명 등) 정제 후 핵심 명사구(`clean_topic`) 추출.
+     * 5대 도메인(비즈니스/스타트업, IT/기술/AI, 과학/학술, 인문/철학/사회, 일반 교양/라이프)별 완결형 명사/서술형 4단계 목차 자동 생성 (물음표 맹탕 질문형 완전 제거).
+  3. **챕터 비상 폴백 템플릿 전면 리팩토링 (`backend/services/llm/chapter.py`)**:
+     * `_build_heuristic_chapter` 및 본문 Fallback 합성 가드레일에서 기계적 주어 치환 폐기. 접두어/물음표를 정제한 `topic_phrase`를 서두에 단 1회 자연스럽게 배치하고 각 단락은 유려한 완성형 설명문으로 재편.
+     * `### 3. 실무 활용 팁 & 주의사항`, `### 4. 실무 활용 팁 & 점검 포인트` 표준 헤더 준수.
+  4. **사후 검증 필터 및 정제 (`backend/services/llm/validators.py`)**:
+     * `sanitize_chapter_narrative`: 문단 첫머리 잔류 메타 주어 정제.
+     * `validate_chapter_narrative`: 관찰자 메타 발화 3회 이상 출현 시 즉시 탈락(Reject) 및 재시도 에스컬레이션 트리거.
+* **검증 결과**:
+  * 신규 단위 테스트 `tests/test_heuristic_and_narrative_style.py` (7개 테스트 100% 통과, Exit code 0).
+  * 서술형 구조 전체 테스트 `tests/test_narrative_structure.py` (23개 테스트 100% 통과, Exit code 0).
+  * 회귀 테스트 `tests/test_pipeline_config.py`, `tests/test_admin_c_plan.py`, `tests/test_track_a_neon_and_quota.py` 전체 무결점 통과 (총 44개 테스트 100% Pass).
+
 ---
 
 ## 3. Notion 버그 리포트 관리 현황
@@ -178,12 +263,12 @@ Interactive Video Study Guide System은 유튜브 영상 또는 웹 문서를 �
 ## 4. 운영 환경 배포 및 명령어 가이드
 
 ### 4.1 로컬 및 운영 검증 완료 상태
-* **백엔드 컴파일 검증 완료**: `tasks.py`, `chapter.py`, `outline.py`, `validators.py`, `models.py`, `job_manager.py`, `auth.py`, `guide.py` (Exit code 0)
-* **PostgreSQL 및 쿼터 단위 테스트 완료**: `python tests/test_track_a_neon_and_quota.py` (5개 테스트 전체 통과, Exit code 0)
-* **프론트엔드 Turbopack 빌드 완료**: `cd frontend && npm run build` (Exit code 0)
-* **안드로이드 클라우드 APK 빌드 완료**: GitHub Actions Build #34767765608 성공 (`app-debug.apk`, 11.9MB 생성 및 로컬 다운로드 완료)
-* **AWS EC2 운영 서버 배포 완료**: FastAPI 및 Celery 컨테이너 리빌드/재기동 확인 (`13.209.73.143:8000/health` 200 OK)
-* **Vercel Production 배포 완료**: `main` 브랜치 자동 배포
+* **백엔드 전체 테스트 (2026-12-10, 격리 SQLite)**: `pytest tests -v` **69 passed, 0 failed** (Exit code 0)
+* **PostgreSQL 테스트 차단 가드 검증**: `DATABASE_URL="postgresql://..." pytest tests -q` 즉시 중단 확인 (Exit code 4)
+* **프론트엔드 TypeScript 검사 (2026-12-10)**: `cd frontend && npx tsc --noEmit` 에러 0건 (Exit code 0)
+* **프론트엔드 프로덕션 빌드 (`next build`)**: 이번 세션에서는 `tsc --noEmit`만 실행 (`next build` 및 `eslint` 미실행 — `[미확인]`)
+* **안드로이드 클라우드 APK 빌드**: GitHub Actions Build #34767765608 성공 (`app-debug.apk`, 11.9MB)
+* **운영 서버(AWS EC2 / Vercel) 동기화**: 2026-12-10 수정분은 로컬 워킹 트리에만 반영된 상태이며, Git 커밋·푸시 및 EC2 재배포 전 (`[미확인]`)
 
 ### 4.2 Git 배포 내역
 * **최신 커밋**: `ef96e9b` (`revert: rollback audio/mp3 file upload and meeting minutes pipeline completely`)
@@ -206,13 +291,17 @@ Interactive Video Study Guide System은 유튜브 영상 또는 웹 문서를 �
 
 ## 5. 다음 세션 인수인계 지침
 
-1. **새 세션 시작 시 (Track B 전담)**:
-   * 본 `HANDOVER.md`를 최우선으로 검토하고 이전 작업 맥락(Track A 전체 완수 및 EC2 배포 완료)과 현재 진행 상태를 사용자에게 브리핑한 후 작업을 개시할 것.
-2. **Track B 핵심 과제 착수**:
-   * 현재 `In Progress` 상태인 `[Bug Report] 목차 안전망의 맹탕 질문형 챕터명 및 본문 내 기계적 주어 반복 노출 이슈`를 해결할 것.
-   * `backend/services/outline.py`의 휴리스틱 질문형 목차 폴백 로직을 도메인 맞춤형 서술식 챕터명으로 전면 개편.
-   * `backend/prompts/chapter_guide.py`에 `"이 영상은~"`, `"화자는~"` 등 기계적 3인칭 주어 반복 금지 가드레일 주입 및 검증.
-3. **코드 수정 시 필수 원칙 준수**:
+1. **새 세션 시작 시**:
+   * 본 `HANDOVER.md`를 최우선으로 검토하고 이전 작업 맥락(2026-12-10 Claude 검수 기반 §5.1~§5.3 반영 및 69개 테스트 통과)과 현재 상태를 사용자에게 브리핑한 후 작업을 개시할 것.
+2. **운영/로컬 환경 수동 조치 체크 (배포 전 필수)**:
+   * 로컬 `.env`의 `DATABASE_URL`을 개발용 SQLite(또는 Neon 브랜치 DB)로 분리하고, 기존 운영 Neon 비밀번호 및 `ADMIN_SECRET_KEY` 교체를 권장.
+   * AWS EC2 `backend/.env`에 `ADMIN_SECRET_KEY`, `REDIS_PASSWORD`, `SUPABASE_JWT_SECRET` 설정 확인 및 보안 그룹 6379 인바운드 차단 확인.
+   * 로컬 워킹 트리 변경사항 커밋 전 `cd frontend && npm run build` 및 `npm run lint` 실행 권장.
+3. **선택적 후속 과제 (별도 의사결정 필요)**:
+   * **`P1-09`**: LLM 재시도 계층 단일화 및 비동기 SDK(`client.aio`, `AsyncOpenAI`) 전환.
+   * **`P2-08`**: 실행 경로 단일화 (Celery 일원화 vs DB 기반 단일 워커 큐).
+   * **Notion 버그 리포트 상태 전환**: 사용자가 명시적으로 해결 확인 피드백을 전달한 건에 한해 `Resolved`로 전환.
+4. **코드 수정 시 필수 원칙 준수**:
    * 한국어 응답 원칙 준수.
    * 모든 수정 후 TypeScript / Python 에러 체크 필수.
    * 널/예외 처리 강화 (네트워크 단절, 외부 API 에러, 모델 파싱 실패 시 서비스 다운 방지).

@@ -35,20 +35,34 @@ def sanitize_chapter_narrative(content: str, section_title: str = "") -> str:
         escaped_title = re.escape(section_title.strip())
         sanitized = re.sub(rf'^\s*(?:#{{1,4}}\s*)?(?:\d+\.\s*)?{escaped_title}\s*\n+', '', sanitized.strip(), flags=re.IGNORECASE)
 
-    # 3. 첫 줄이 제목인 경우 보존하면서 두 번째 줄 이하의 인사말 블록 제거
+    # 3. 첫 줄이 제목인 경우 보존하면서 두 번째 줄 이하의 순수 인사말/예고 문장만 한 문장 단위로 제거 (P1-07)
+    _greeting_pat = r'^\s*(?:\*\*)?(?:안녕하세요|반갑습니다|환영합니다)[^.!?\n]*(?:[.!?]+|\n+)(?:\*\*)?\s*'
+    _intro_teaser_pat = (
+        r'^\s*(?:\*\*)?(?:이번\s*(?:챕터|시간|강의|가이드)에서는?|오늘(?:\s*우리가)?\s*(?:함께)?\s*(?:살펴볼|알아볼|파헤쳐\s*볼|배워볼))'
+        r'[^.!?\n]*(?:알아보겠습니다|살펴보겠습니다|배워보겠습니다|시작하겠습니다|파헤쳐\s*보겠습니다|짚어보겠습니다|함께\s*가보시죠)[.!?]+(?:\*\*)?\s*'
+    )
+    _tutor_intro_pat = r'^\s*(?:\*\*)?(?:여러분의\s*(?:튜터|멘토|가이드|파트너)[^.!?\n]*[.!?]+)(?:\*\*)?\s*'
+
+    def _strip_leading_greetings(text: str) -> str:
+        prev = None
+        cur = text
+        while prev != cur:
+            prev = cur
+            cur = re.sub(_greeting_pat, '', cur, flags=re.IGNORECASE)
+            cur = re.sub(_tutor_intro_pat, '', cur, flags=re.IGNORECASE)
+            cur = re.sub(_intro_teaser_pat, '', cur, flags=re.IGNORECASE)
+        return cur
+
     lines = sanitized.strip().split('\n')
     if lines and (lines[0].startswith('#') or (len(lines[0].strip()) < 80 and not lines[0].strip().endswith('.'))):
         first_line = lines[0]
-        rest = '\n'.join(lines[1:]).strip()
-        rest = re.sub(r'^\s*(?:\*\*)?(?:안녕하세요|반갑습니다|환영합니다)[\s\S]*?(?:입니다|멘토입니다|튜터입니다|가이드입니다|파트너입니다)[.!\n]+(?:\*\*)?\s*', '', rest, flags=re.IGNORECASE)
-        rest = re.sub(r'^\s*(?:\*\*)?(?:이번\s*(?:챕터|시간|강의|가이드)에서는?|오늘(?:\s*우리가)?\s*(?:함께)?\s*(?:살펴볼|알아볼|파헤쳐\s*볼|배워볼))[\s\S]*?(?:알아보겠습니다|살펴보겠습니다|배워보겠습니다|시작하겠습니다|파헤쳐\s*보겠습니다|짚어보겠습니다|함께\s*가보시죠|하겠습니다|합니다|입니다)[.!\n]+(?:\*\*)?\s*', '', rest, flags=re.IGNORECASE)
-        rest = re.sub(r'^\s*(?:\*\*)?(?:안녕하세요|반갑습니다|환영합니다)[^\n]*?(?:\*\*)?\n+', '', rest, flags=re.IGNORECASE)
+        rest = _strip_leading_greetings('\n'.join(lines[1:]).strip())
         sanitized = first_line + '\n\n' + rest
 
-    # 4. 제목 없이 바로 시작된 최상단 서두 인사말 / 자기소개 문구 제거
-    sanitized = re.sub(r'^\s*(?:\*\*)?(?:안녕하세요|반갑습니다|환영합니다)[\s\S]*?(?:입니다|멘토입니다|튜터입니다|가이드입니다|파트너입니다)[.!\n]+(?:\*\*)?\s*', '', sanitized.strip(), flags=re.IGNORECASE)
-    sanitized = re.sub(r'^\s*(?:\*\*)?(?:이번\s*(?:챕터|시간|강의|가이드)에서는?|오늘(?:\s*우리가)?\s*(?:함께)?\s*(?:살펴볼|알아볼|파헤쳐\s*볼|배워볼))[\s\S]*?(?:알아보겠습니다|살펴보겠습니다|배워보겠습니다|시작하겠습니다|파헤쳐\s*보겠습니다|짚어보겠습니다|함께\s*가보시죠|하겠습니다|합니다|입니다)[.!\n]+(?:\*\*)?\s*', '', sanitized.strip(), flags=re.IGNORECASE)
-    sanitized = re.sub(r'^\s*(?:\*\*)?(?:안녕하세요|반갑습니다|환영합니다)[^\n]*?(?:\*\*)?\n+', '', sanitized.strip(), flags=re.IGNORECASE)
+    # 4. 제목 없이 바로 시작된 최상단 순수 인사말 / 예고 문장 제거 (한 문장 단위 제한)
+    sanitized = _strip_leading_greetings(sanitized.strip())
+
+    # P1-07: 문단 첫머리 주어 절단(구 5단계) 제거 — 정상 내용 문장 훼손 및 문단 병합 방지
 
     return sanitized.strip()
 
@@ -96,5 +110,37 @@ def validate_chapter_narrative(content: str, min_chars: int = 1000, min_narrativ
     if english_chars >= 100 and (korean_chars / (korean_chars + english_chars)) < 0.4:
         ratio_pct = int((korean_chars / (korean_chars + english_chars)) * 100)
         return False, f"출력 본문에 외국어(영어 등) 비율이 너무 높습니다 (한글 비율: {ratio_pct}% < 40%). 본문 전체를 100% 한국어로 번역해야 합니다."
+
+    # 6. 기계적 관찰자 메타 주어 과다 반복 검증 (직접 지식 전달형 서술 강제)
+    meta_subjects = re.findall(r'(?:이\s*영상(?:은|에서는|을|의)|본\s*영상(?:은|에서는|의)|화자(?:는|의|가)|강연자(?:는|의|가)|이\s*챕터(?:는|에서는|의)|본\s*챕터(?:는|에서는|의)|이번\s*파트(?:는|에서는|의))', trimmed)
+    if len(meta_subjects) >= 3:
+        return False, f"본문에 관찰자 메타 주어(예: '이 영상은', '화자는' 등)가 {len(meta_subjects)}회 과도하게 반복되었습니다. 제3자 중계 대신 지식 그 자체를 주어로 직접 서술해야 합니다."
+
+    # 7. 반복 텍스트 / 저엔트로피 스팸 거부 (P1-06: V12a 대응)
+    body_for_entropy = INTERACTIVE_TAG_PATTERN.split(trimmed)[0] if tag_match else trimmed
+    tokens = re.findall(r'[가-힣a-zA-Z0-9]{2,}', body_for_entropy)
+    if len(tokens) >= 20:
+        unique_tokens = set(tokens)
+        if len(unique_tokens) < 10:
+            return False, f"본문의 고유 어휘 수가 지나치게 적습니다(고유 {len(unique_tokens)}개 / 전체 {len(tokens)}개). 반복 텍스트로 판정되었습니다."
+        most_common_freq = max(tokens.count(t) for t in unique_tokens)
+        if (most_common_freq / len(tokens)) >= 0.4:
+            return False, "동일 어휘가 본문 전체의 40% 이상 반복되었습니다. 반복 텍스트로 판정되었습니다."
+    elif len(body_for_entropy.strip()) >= 200 and len(set(body_for_entropy.replace(" ", "").replace("\n", ""))) < 10:
+        return False, "본문이 소수 문자의 단순 반복으로 구성되어 있습니다."
             
     return True, "유효한 서술형 본문 및 2단계 구조입니다."
+
+
+def measure_source_grounding(narrative: str, source_text: str) -> float:
+    """
+    생성된 본문과 원문(자막) 간의 핵심 어휘(2자 이상 한글/영문/숫자) 중첩률(0.0 ~ 1.0)을 반환합니다 (P1-06).
+    """
+    if not narrative or not source_text:
+        return 0.0
+    src_tokens = set(re.findall(r'[가-힣a-zA-Z0-9]{2,}', source_text.lower()))
+    nar_tokens = set(re.findall(r'[가-힣a-zA-Z0-9]{2,}', narrative.lower()))
+    if not src_tokens or not nar_tokens:
+        return 0.0
+    overlap = src_tokens.intersection(nar_tokens)
+    return round(len(overlap) / min(len(nar_tokens), max(1, len(src_tokens))), 4)

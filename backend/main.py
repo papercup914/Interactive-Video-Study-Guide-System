@@ -51,6 +51,8 @@ async def get_my_profile(current_user: dict = Depends(get_current_user)):
 
 import asyncio
 
+_startup_tasks = set()
+
 @app.on_event("startup")
 async def startup_event():
     from backend.config import settings
@@ -67,7 +69,21 @@ async def startup_event():
         except Exception as e:
             print(f"[Startup Warning] Failed background cache integrity check: {e}")
 
-    asyncio.create_task(_bg_cache_cleanup())
+    async def _bg_stale_job_reaper():
+        from backend.services.job_manager import reap_stale_jobs
+        while True:
+            try:
+                reaped = await asyncio.to_thread(reap_stale_jobs, 15)
+                if reaped > 0:
+                    print(f"[Job Reaper] Marked {reaped} stale orphan job(s) as failed.")
+            except Exception as e:
+                print(f"[Job Reaper Warning] {e}")
+            await asyncio.sleep(300)
+
+    for coro in (_bg_cache_cleanup(), _bg_stale_job_reaper()):
+        task = asyncio.create_task(coro)
+        _startup_tasks.add(task)
+        task.add_done_callback(_startup_tasks.discard)
 
 from backend.routers import guide, discussion, admin
 

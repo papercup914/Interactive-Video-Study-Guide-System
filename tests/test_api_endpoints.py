@@ -29,14 +29,30 @@ class TestApiEndpoints(unittest.TestCase):
         self.assertIsInstance(data, list)
 
     def test_admin_health_endpoint(self):
-        """관리자 헬스체크 엔드포인트 및 is_mock / real_stats 플래그 검증"""
-        response = self.client.get("/api/admin/health")
-        self.assertEqual(response.status_code, 200)
-        data = response.json()
-        self.assertTrue(data.get("is_mock"))
-        self.assertIn("real_stats", data)
-        self.assertIn("summary", data)
-        self.assertIn("logs", data)
+        """관리자 헬스체크 엔드포인트 인증 강제(P0-03) 및 is_mock / real_stats 플래그 검증"""
+        prev_secret = os.environ.get("ADMIN_SECRET_KEY")
+        os.environ["ADMIN_SECRET_KEY"] = "test-admin-secret-endpoints"
+        try:
+            # 무인증 요청은 401 차단
+            unauth_res = self.client.get("/api/admin/health")
+            self.assertEqual(unauth_res.status_code, 401)
+
+            # 올바른 관리자 헤더 포함 시 200
+            response = self.client.get(
+                "/api/admin/health",
+                headers={"X-Admin-Secret": "test-admin-secret-endpoints"}
+            )
+            self.assertEqual(response.status_code, 200)
+            data = response.json()
+            self.assertNotIn("is_mock", data)
+            self.assertIn("real_stats", data)
+            self.assertIn("summary", data)
+            self.assertIn("logs", data)
+        finally:
+            if prev_secret is None:
+                os.environ.pop("ADMIN_SECRET_KEY", None)
+            else:
+                os.environ["ADMIN_SECRET_KEY"] = prev_secret
 
     def test_config_settings_validation(self):
         """pydantic-settings 중앙 설정 객체 검증"""

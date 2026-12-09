@@ -1,8 +1,11 @@
+import ipaddress
 import os
+import socket
 import time
 import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Any
+from urllib.parse import urlparse
 from google import genai
 from backend.config import settings
 
@@ -107,6 +110,65 @@ def is_gemini_provider(provider: str = None) -> bool:
         return True
     return "gemini" in p or "google" in p or p == "default"
 
+def validate_custom_base_url(url: str) -> str:
+    """
+    BYOK 사용자 지정 base_url의 보안 유효성을 검증합니다 (P0-04 SSRF 방지).
+    - https 스킴만 허용
+    - localhost, 내부 도메인 및 사설/루프백/링크로컬 IP 대역 차단
+    """
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("유효하지 않은 custom_base_url입니다.")
+
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("custom_base_url은 https:// 스킴만 허용됩니다.")
+
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise ValueError("custom_base_url에 유효한 호스트명이 필요합니다.")
+
+    blocked_hosts = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "metadata.google.internal"}
+    if hostname in blocked_hosts or hostname.endswith((".local", ".internal", ".localhost")):
+        raise ValueError(f"허용되지 않은 내부 호스트입니다: {hostname}")
+
+    def _is_forbidden_ip(ip_str: str) -> bool:
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+            return (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_reserved
+                or ip_obj.is_unspecified
+            )
+        except ValueError:
+            return False
+
+    # IP 리터럴 직접 검사
+    try:
+        ipaddress.ip_address(hostname)
+        if _is_forbidden_ip(hostname):
+            raise ValueError(f"사설/루프백/예약 IP 대역은 허용되지 않습니다: {hostname}")
+        return cleaned
+    except ValueError as e:
+        if "허용되지 않습니다" in str(e):
+            raise
+
+    # 도메인인 경우 DNS 해석 결과 중 내부 IP가 포함되는지 검사 (오프라인/DNS 실패 시에도 IP 리터럴 차단은 유지)
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+        for info in infos:
+            addr = info[4][0]
+            if _is_forbidden_ip(addr):
+                raise ValueError(f"내부 네트워크 IP로 해석되는 호스트는 허용되지 않습니다: {hostname}")
+    except socket.gaierror:
+        pass
+
+    return cleaned
+
+
 def get_openai_client(
     provider: str = None, 
     custom_api_key: Optional[str] = None, 
@@ -114,43 +176,54 @@ def get_openai_client(
     timeout: float = 60.0
 ):
     """OpenAI 호환 API 클라이언트(Groq, OpenRouter, NVIDIA NIM, Cerebras, OpenAI, BYOK)를 생성합니다."""
-    api_key = custom_api_key
-    target_base_url = custom_base_url
+    cleaned_custom_key = custom_api_key.strip() if isinstance(custom_api_key, str) and custom_api_key.strip() else None
+    cleaned_custom_url = custom_base_url.strip() if isinstance(custom_base_url, str) and custom_base_url.strip() else None
+
+    # P0-04: custom_base_url 단독 입력으로 서버 API 키가 임의 URL로 유출되는 경로 원천 차단
+    if cleaned_custom_url and not cleaned_custom_key:
+        raise ValueError("custom_base_url은 개인 API 키(custom_api_key)와 함께 제공되어야 합니다.")
+
+    if cleaned_custom_url:
+        cleaned_custom_url = validate_custom_base_url(cleaned_custom_url)
+
+    api_key = cleaned_custom_key
+    target_base_url = cleaned_custom_url
     p_lower = str(provider).lower() if provider else ""
     
     if not api_key:
+        # 서버 키 사용 경로: 반드시 서버가 지정한 공식 엔드포인트만 사용 (target_base_url은 None 상태 보장)
         if "groq" in p_lower:
             api_key = settings.groq_api_key or os.getenv("GROQ_API_KEY")
-            target_base_url = target_base_url or "https://api.groq.com/openai/v1"
+            target_base_url = "https://api.groq.com/openai/v1"
         elif "openrouter" in p_lower or ":free" in p_lower:
             api_key = settings.openrouter_api_key or os.getenv("OPENROUTER_API_KEY")
-            target_base_url = target_base_url or "https://openrouter.ai/api/v1"
+            target_base_url = "https://openrouter.ai/api/v1"
         elif provider == "cerebras/gpt-oss-120b":
             api_key = settings.cerebras_api_key or os.getenv("CEREBRAS_API_KEY")
-            target_base_url = target_base_url or "https://api.cerebras.ai/v1"
+            target_base_url = "https://api.cerebras.ai/v1"
         elif provider == "glm-5.2":
             api_key = settings.glm_api_key or os.getenv("GLM_API_KEY")
         elif "nemotron" in p_lower or "nvidia" in p_lower:
             api_key = settings.nemotron_3_ultra_api_key or settings.glm_api_key or os.getenv("NEMOTRON_3_ULTRA_API_KEY") or os.getenv("GLM_API_KEY")
-            target_base_url = target_base_url or "https://integrate.api.nvidia.com/v1"
+            target_base_url = "https://integrate.api.nvidia.com/v1"
         elif (settings.openai_api_key or os.getenv("OPENAI_API_KEY")) and (settings.openai_api_key or os.getenv("OPENAI_API_KEY")) != "여기에_OPENAI_API_키를_입력하세요":
             api_key = settings.openai_api_key or os.getenv("OPENAI_API_KEY")
         else:
             if settings.openrouter_api_key or os.getenv("OPENROUTER_API_KEY"):
                 api_key = settings.openrouter_api_key or os.getenv("OPENROUTER_API_KEY")
-                target_base_url = target_base_url or "https://openrouter.ai/api/v1"
+                target_base_url = "https://openrouter.ai/api/v1"
             elif settings.groq_api_key or os.getenv("GROQ_API_KEY"):
                 api_key = settings.groq_api_key or os.getenv("GROQ_API_KEY")
-                target_base_url = target_base_url or "https://api.groq.com/openai/v1"
+                target_base_url = "https://api.groq.com/openai/v1"
             elif settings.nemotron_3_ultra_api_key or os.getenv("NEMOTRON_3_ULTRA_API_KEY"):
                 api_key = settings.nemotron_3_ultra_api_key or os.getenv("NEMOTRON_3_ULTRA_API_KEY")
-                target_base_url = target_base_url or "https://integrate.api.nvidia.com/v1"
+                target_base_url = "https://integrate.api.nvidia.com/v1"
             
     if not api_key:
         raise ValueError(f"{provider if provider else 'AI'} 모델을 위한 API 키가 설정되지 않았습니다. 개인 API Key를 입력하거나 .env 설정을 확인해주세요.")
     
     # 키 접두사 기반 자동 엔드포인트 판별
-    if not custom_base_url:
+    if not cleaned_custom_url:
         if api_key.startswith("sk-or-"):
             target_base_url = "https://openrouter.ai/api/v1"
         elif api_key.startswith("gsk_"):

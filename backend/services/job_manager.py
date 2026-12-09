@@ -1,12 +1,15 @@
 import json
 import os
-from typing import Dict, Any
-from datetime import datetime, timezone
+import threading
+from typing import Dict, Any, List, Optional, Union
+from datetime import datetime, timedelta, timezone
 from backend.data.database import SessionLocal, engine
 from backend.data.models import Base, Job, JobCheckpoint, StudyGuide, BatchJob, BatchVideoItem, UserUsage, SystemConfig
-from typing import List, Optional
 
 from sqlalchemy import text, or_, inspect
+from sqlalchemy.exc import IntegrityError
+
+_QUOTA_LOCK = threading.Lock()
 
 # Lazy / idempotent schema initialization flag
 _schema_initialized = False
@@ -32,19 +35,25 @@ def init_db_schema() -> None:
                 if col not in batch_cols:
                     conn.execute(text(f"ALTER TABLE batch_jobs ADD COLUMN {col} {col_type}"))
                     
-        # 2. study_guides 테이블의 video_id 및 user_id 컬럼 검사
+        # 2. study_guides 테이블의 video_id, user_id, chapter_metadata 컬럼 검사
         guide_cols = {c["name"] for c in inspector.get_columns("study_guides")}
         with engine.begin() as conn:
             if "video_id" not in guide_cols:
                 conn.execute(text("ALTER TABLE study_guides ADD COLUMN video_id VARCHAR"))
             if "user_id" not in guide_cols:
                 conn.execute(text("ALTER TABLE study_guides ADD COLUMN user_id VARCHAR"))
+            if "chapter_metadata" not in guide_cols:
+                conn.execute(text("ALTER TABLE study_guides ADD COLUMN chapter_metadata TEXT"))
                 
-        # 3. jobs 테이블의 user_id 컬럼 검사
+        # 3. jobs 테이블의 user_id, request_payload, updated_at 컬럼 검사
         job_cols = {c["name"] for c in inspector.get_columns("jobs")}
-        if "user_id" not in job_cols:
-            with engine.begin() as conn:
+        with engine.begin() as conn:
+            if "user_id" not in job_cols:
                 conn.execute(text("ALTER TABLE jobs ADD COLUMN user_id VARCHAR"))
+            if "request_payload" not in job_cols:
+                conn.execute(text("ALTER TABLE jobs ADD COLUMN request_payload TEXT"))
+            if "updated_at" not in job_cols:
+                conn.execute(text("ALTER TABLE jobs ADD COLUMN updated_at TIMESTAMP"))
 
         _schema_initialized = True
     except Exception as e:
@@ -94,8 +103,14 @@ def get_study_guide(job_id: str) -> dict:
         except:
             notes = []
             
+        try:
+            chapter_metadata = json.loads(guide.chapter_metadata) if getattr(guide, "chapter_metadata", None) and guide.chapter_metadata.strip() else {}
+        except Exception:
+            chapter_metadata = {}
+
         return {
             "id": guide.id,
+            "user_id": guide.user_id,
             "url": guide.url,
             "title": guide.title,
             "image_url": guide.image_url,
@@ -108,12 +123,21 @@ def get_study_guide(job_id: str) -> dict:
             "generation_time_sec": guide.generation_time_sec,
             "length_preset": guide.length_preset,
             "analogy_preset": guide.analogy_preset,
-            "video_duration": guide.video_duration
+            "video_duration": guide.video_duration,
+            "chapter_metadata": chapter_metadata,
         }
 
-def update_study_guide_notes(job_id: str, document: dict, notes: list) -> bool:
+def update_study_guide_notes(
+    job_id: str,
+    document: dict,
+    notes: list,
+    owner_user_id: Optional[str] = None,
+) -> bool:
     with SessionLocal() as db:
-        guide = db.query(StudyGuide).filter(StudyGuide.id == job_id).first()
+        query = db.query(StudyGuide).filter(StudyGuide.id == job_id)
+        if owner_user_id is not None:
+            query = query.filter(StudyGuide.user_id == owner_user_id)
+        guide = query.first()
         if not guide:
             return False
             
@@ -122,19 +146,46 @@ def update_study_guide_notes(job_id: str, document: dict, notes: list) -> bool:
         db.commit()
         return True
 
-def create_job(job_id: str, user_id: Optional[str] = None) -> None:
+def create_job(
+    job_id: str,
+    user_id: Optional[str] = None,
+    url: Optional[str] = None,
+    request_payload: Optional[Dict[str, Any]] = None,
+) -> None:
+    safe_payload_json = None
+    if isinstance(request_payload, dict):
+        # 보안: BYOK 키 등 민감 필드는 DB에 저장하지 않음
+        sanitized = {
+            k: v for k, v in request_payload.items()
+            if k not in ("custom_api_key", "custom_base_url")
+        }
+        safe_payload_json = json.dumps(sanitized, ensure_ascii=False)
+    now = datetime.now(timezone.utc)
     with SessionLocal() as db:
-        new_job = Job(id=job_id, user_id=user_id, status="pending", progress="")
+        new_job = Job(
+            id=job_id,
+            user_id=user_id,
+            url=(url.strip() if isinstance(url, str) and url.strip() else None),
+            request_payload=safe_payload_json,
+            status="pending",
+            progress="",
+            created_at=now,
+            updated_at=now,
+        )
         db.add(new_job)
         db.commit()
 
-def update_job_status(job_id: str, status: str, progress: str = "") -> None:
+def update_job_status(job_id: str, status: str, progress: Union[str, dict] = "") -> None:
     with SessionLocal() as db:
         job = db.query(Job).filter(Job.id == job_id).first()
         if job:
             job.status = status
             if progress:
-                job.progress = progress
+                if isinstance(progress, dict):
+                    job.progress = json.dumps(progress, ensure_ascii=False)
+                else:
+                    job.progress = str(progress)
+            job.updated_at = datetime.now(timezone.utc)
             db.commit()
 
 def finish_job(job_id: str, document: Dict[str, str], url: str = None, title: str = None) -> None:
@@ -142,7 +193,15 @@ def finish_job(job_id: str, document: Dict[str, str], url: str = None, title: st
         job = db.query(Job).filter(Job.id == job_id).first()
         if job:
             job.status = "completed"
-            job.progress = "100%"
+            job.progress = json.dumps({
+                "step_index": 4,
+                "total_steps": 4,
+                "step_title": "가이드 완성",
+                "percent": 100,
+                "text": "가이드 생성 완료!",
+                "chapters_completed": len(document) if document else 0,
+                "total_chapters": len(document) if document else 0
+            }, ensure_ascii=False)
             job.document = json.dumps(document, ensure_ascii=False)
             job.url = url
             job.title = title
@@ -154,11 +213,8 @@ def fail_job(job_id: str, error_message: str) -> None:
         if job:
             job.status = "failed"
             job.error = error_message
+            job.updated_at = datetime.now(timezone.utc)
             db.commit()
-            
-    os.makedirs("backend/data", exist_ok=True)
-    with open("backend/data/last_error.txt", "w", encoding="utf-8") as f:
-        f.write(f"Job: {job_id}\nError: {error_message}")
 
 def get_job(job_id: str) -> Dict[str, Any]:
     with SessionLocal() as db:
@@ -166,15 +222,40 @@ def get_job(job_id: str) -> Dict[str, Any]:
         if not job:
             return None
             
+        raw_progress = job.progress or ""
+        progress_detail = None
+        progress_text = raw_progress
+
+        if raw_progress.startswith("{") and raw_progress.endswith("}"):
+            try:
+                progress_detail = json.loads(raw_progress)
+                if isinstance(progress_detail, dict):
+                    progress_text = progress_detail.get("text", raw_progress)
+                else:
+                    progress_detail = None
+            except Exception:
+                progress_detail = None
+
+        parsed_payload = None
+        if getattr(job, "request_payload", None):
+            try:
+                parsed_payload = json.loads(job.request_payload)
+            except Exception:
+                parsed_payload = None
+
         job_dict = {
             "id": job.id,
+            "user_id": job.user_id,
             "status": job.status,
-            "progress": job.progress,
+            "progress": progress_text,
+            "progress_detail": progress_detail,
             "document": json.loads(job.document) if job.document else {},
             "url": job.url,
             "title": job.title,
+            "request_payload": parsed_payload,
             "error": job.error,
-            "created_at": _format_datetime(job.created_at)
+            "created_at": _format_datetime(job.created_at),
+            "updated_at": _format_datetime(getattr(job, "updated_at", None) or job.created_at),
         }
         return job_dict
 
@@ -215,6 +296,7 @@ def save_study_guide(
     analogy_preset: str = None, 
     video_duration: str = None,
     user_id: str = None,
+    chapter_metadata: Optional[dict] = None,
     **kwargs
 ) -> None:
     """
@@ -246,6 +328,7 @@ def save_study_guide(
         
         doc_json = json.dumps(document or {}, ensure_ascii=False)
         notes_json = json.dumps([], ensure_ascii=False)
+        meta_json = json.dumps(chapter_metadata, ensure_ascii=False) if isinstance(chapter_metadata, dict) else None
         
         guide = db.query(StudyGuide).filter(StudyGuide.id == job_id).first()
         if guide:
@@ -261,6 +344,8 @@ def save_study_guide(
             guide.length_preset = length_preset
             guide.analogy_preset = analogy_preset
             guide.video_duration = video_duration
+            if meta_json is not None:
+                guide.chapter_metadata = meta_json
             if user_id:
                 guide.user_id = user_id
             if not guide.notes:
@@ -270,16 +355,20 @@ def save_study_guide(
                 id=job_id, user_id=user_id, video_id=vid, url=url or "", title=title or "", image_url=image_url or "", provider=provider or "youtube",
                 document=doc_json, learning_profile=learning_profile or "", profile_message=profile_message or "",
                 generation_time_sec=generation_time_sec or 0, length_preset=length_preset,
-                analogy_preset=analogy_preset, video_duration=video_duration, notes=notes_json
+                analogy_preset=analogy_preset, video_duration=video_duration, notes=notes_json,
+                chapter_metadata=meta_json,
             )
             db.add(guide)
         db.commit()
 
-def get_all_study_guides(user_id: Optional[str] = None) -> list:
+def get_all_study_guides(user_id: Optional[str] = None, include_legacy: bool = False) -> list:
     with SessionLocal() as db:
         query = db.query(StudyGuide)
         if user_id:
-            query = query.filter(or_(StudyGuide.user_id == user_id, StudyGuide.user_id == None))
+            if include_legacy:
+                query = query.filter(or_(StudyGuide.user_id == user_id, StudyGuide.user_id == None))
+            else:
+                query = query.filter(StudyGuide.user_id == user_id)
         guides = query.order_by(StudyGuide.created_at.desc()).all()
         
         result = []
@@ -314,29 +403,46 @@ def get_all_study_guides(user_id: Optional[str] = None) -> list:
 
 def check_and_increment_quota(user_id: str, max_daily: int = 3) -> tuple[bool, int, int]:
     """
-    유저의 일일 가이드 생성 쿼터를 확인하고 원자적으로 1 증가시킵니다.
+    유저의 일일 가이드 생성 쿼터를 확인하고 원자적으로 1 증가시킵니다 (P1-11).
+    - INSERT 충돌(IntegrityError) 방어 + 조건부 UPDATE(WHERE generation_count < max_daily)로
+      동시 다중 요청에서도 정확히 max_daily 건만 허용합니다.
     반환값: (is_allowed, current_count, max_limit)
     """
     if not user_id:
         user_id = "anonymous"
-        
+
     date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     usage_id = f"{user_id}:{date_str}"
-    
-    with SessionLocal() as db:
-        usage = db.query(UserUsage).filter(UserUsage.id == usage_id).first()
-        if not usage:
-            usage = UserUsage(id=usage_id, user_id=user_id, date=date_str, generation_count=0)
-            db.add(usage)
-            db.flush()
-            
-        if usage.generation_count >= max_daily:
-            return False, usage.generation_count, max_daily
-            
-        usage.generation_count += 1
-        usage.updated_at = datetime.now(timezone.utc)
-        db.commit()
-        return True, usage.generation_count, max_daily
+    now = datetime.now(timezone.utc)
+
+    with _QUOTA_LOCK:
+        with SessionLocal() as db:
+            # 1. 레코드가 없으면 안전하게 초기 행 삽입 (경합 시 IntegrityError 무시)
+            exists = db.query(UserUsage.id).filter(UserUsage.id == usage_id).first()
+            if not exists:
+                try:
+                    db.add(UserUsage(id=usage_id, user_id=user_id, date=date_str, generation_count=0, updated_at=now))
+                    db.commit()
+                except IntegrityError:
+                    db.rollback()
+
+            # 2. 조건부 원자적 UPDATE (generation_count < max_daily)
+            updated_rows = (
+                db.query(UserUsage)
+                .filter(UserUsage.id == usage_id, UserUsage.generation_count < max_daily)
+                .update(
+                    {
+                        UserUsage.generation_count: UserUsage.generation_count + 1,
+                        UserUsage.updated_at: now,
+                    },
+                    synchronize_session=False,
+                )
+            )
+            db.commit()
+
+            usage = db.query(UserUsage).filter(UserUsage.id == usage_id).first()
+            current_count = usage.generation_count if usage else 0
+            return (updated_rows == 1), current_count, max_daily
 
 def get_user_daily_usage(user_id: str, max_daily: int = 3) -> dict:
     """유저의 오늘 사용량과 남은 횟수를 반환합니다."""
@@ -357,9 +463,12 @@ def get_user_daily_usage(user_id: str, max_daily: int = 3) -> dict:
             "remaining": remaining
         }
 
-def delete_study_guide(job_id: str) -> bool:
+def delete_study_guide(job_id: str, owner_user_id: Optional[str] = None) -> bool:
     with SessionLocal() as db:
-        guide = db.query(StudyGuide).filter(StudyGuide.id == job_id).first()
+        query = db.query(StudyGuide).filter(StudyGuide.id == job_id)
+        if owner_user_id is not None:
+            query = query.filter(StudyGuide.user_id == owner_user_id)
+        guide = query.first()
         if guide:
             db.delete(guide)
             db.commit()
@@ -402,21 +511,76 @@ def get_admin_jobs(limit: int = 50, offset: int = 0, status: Optional[str] = Non
         }
 
 def retry_job(job_id: str) -> Optional[dict]:
-    """실패하거나 중단된 Job의 상태를 pending으로 리셋하고 에러를 초기화합니다."""
+    """
+    실패하거나 중단된 Job을 검증 후 pending으로 리셋합니다 (P1-03).
+    - URL이 없으면 상태를 변경하지 않고 ValueError를 발생시켜 pending 방치를 방지합니다.
+    """
     with SessionLocal() as db:
         job = db.query(Job).filter(Job.id == job_id).first()
         if not job:
             return None
+
+        parsed_payload = {}
+        if getattr(job, "request_payload", None):
+            try:
+                parsed_payload = json.loads(job.request_payload) or {}
+            except Exception:
+                parsed_payload = {}
+
+        effective_url = (job.url or parsed_payload.get("url") or "").strip()
+        if not effective_url:
+            raise ValueError("작업에 등록된 URL 정보가 없어 재시도할 수 없습니다.")
+
+        job.url = effective_url
         job.status = "pending"
         job.progress = "작업 재시도 대기 중..."
         job.error = None
+        job.updated_at = datetime.now(timezone.utc)
         db.commit()
         return {
             "id": job.id,
             "url": job.url,
             "user_id": job.user_id,
-            "status": job.status
+            "status": job.status,
+            "request_payload": parsed_payload,
         }
+
+
+def reap_stale_jobs(stale_minutes: int = 15) -> int:
+    """
+    heartbeat(updated_at)가 stale_minutes 이상 갱신되지 않은 진행 중(고아) Job을 failed로 정리합니다 (P1-04).
+    """
+    active_statuses = (
+        "pending",
+        "processing",
+        "transcribing",
+        "analyzing_context",
+        "generating_outline",
+        "generating_chapters",
+        "finalizing",
+    )
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(minutes=max(0, stale_minutes))
+    reaped = 0
+
+    with SessionLocal() as db:
+        candidates = db.query(Job).filter(Job.status.in_(active_statuses)).all()
+        for job in candidates:
+            last_beat = getattr(job, "updated_at", None) or job.created_at
+            if last_beat is None:
+                is_stale = True
+            else:
+                if last_beat.tzinfo is None:
+                    last_beat = last_beat.replace(tzinfo=timezone.utc)
+                is_stale = last_beat <= cutoff
+            if is_stale:
+                job.status = "failed"
+                job.error = "서버 재시작 또는 작업 응답 시간 초과로 자동 중단되었습니다."
+                job.updated_at = now
+                reaped += 1
+        if reaped > 0:
+            db.commit()
+    return reaped
 
 def delete_job(job_id: str) -> bool:
     """Job 및 연관된 Checkpoint 레코드를 삭제합니다."""

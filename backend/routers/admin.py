@@ -1,3 +1,4 @@
+import hmac
 import os
 import random
 from datetime import datetime, timedelta, timezone
@@ -5,6 +6,18 @@ from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, Header, HTTPException, Depends
 
 router = APIRouter()
+
+
+def check_admin_secret(x_admin_secret: Optional[str] = Header(None, alias="X-Admin-Secret")):
+    expected = os.getenv("ADMIN_SECRET_KEY", "").strip()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="관리자 인증 키(ADMIN_SECRET_KEY)가 서버에 설정되지 않았습니다."
+        )
+    if not x_admin_secret or not hmac.compare_digest(x_admin_secret.strip(), expected):
+        raise HTTPException(status_code=401, detail="관리자 패스코드가 올바르지 않거나 누락되었습니다.")
+    return True
 
 CATEGORY_COLORS = {
     'API Error': '#ef4444',
@@ -142,128 +155,121 @@ def get_raw_logs(now: datetime):
     ]
 
 @router.get("/health")
-async def get_admin_health(
+def get_admin_health(
     timeRange: Optional[str] = '24h',
     category: Optional[str] = 'ALL',
     level: Optional[str] = 'ALL',
-    searchQuery: Optional[str] = ''
+    searchQuery: Optional[str] = '',
+    _: bool = Depends(check_admin_secret),
 ):
-    now = datetime.now()
-    
-    raw_logs = get_raw_logs(now)
+    """P1-12: 목업 데이터를 제거하고 실제 DB(Job, StudyGuide, BatchJob) 집계와 최근 에러 로그를 반환합니다."""
+    now = datetime.now(timezone.utc)
+    real_stats = {
+        "dbConnected": True,
+        "totalJobs": 0,
+        "failedJobs": 0,
+        "completedJobs": 0,
+        "activeJobs": 0,
+        "totalBatchJobs": 0,
+    }
+    avg_gen_ms = 0
+    raw_logs: List[Dict[str, Any]] = []
 
-    # Filter logs
-    filtered_logs = []
+    try:
+        from backend.data.database import SessionLocal
+        from backend.data.models import Job, BatchJob, StudyGuide
+        from sqlalchemy import func as sa_func
+
+        active_statuses = (
+            "pending", "processing", "transcribing", "analyzing_context",
+            "generating_outline", "generating_chapters", "finalizing"
+        )
+        with SessionLocal() as db:
+            real_stats["totalJobs"] = db.query(Job).count()
+            real_stats["failedJobs"] = db.query(Job).filter(Job.status == "failed").count()
+            real_stats["completedJobs"] = db.query(Job).filter(Job.status == "completed").count()
+            real_stats["activeJobs"] = db.query(Job).filter(Job.status.in_(active_statuses)).count()
+            real_stats["totalBatchJobs"] = db.query(BatchJob).count()
+
+            avg_sec = db.query(sa_func.avg(StudyGuide.generation_time_sec)).filter(
+                StudyGuide.generation_time_sec.isnot(None),
+                StudyGuide.generation_time_sec > 0,
+            ).scalar()
+            if avg_sec:
+                avg_gen_ms = int(float(avg_sec) * 1000)
+
+            failed_jobs = (
+                db.query(Job)
+                .filter(Job.status == "failed")
+                .order_by(Job.created_at.desc())
+                .limit(50)
+                .all()
+            )
+            for fj in failed_jobs:
+                err_text = (fj.error or "Unknown error").strip()
+                first_line = err_text.splitlines()[0] if err_text else "Unknown error"
+                raw_logs.append({
+                    "id": fj.id,
+                    "timestamp": fj.created_at.isoformat() if fj.created_at else now.isoformat(),
+                    "level": "error",
+                    "category": "LLM Generation Error",
+                    "message": first_line[:240],
+                    "source": "Backend / Job Pipeline",
+                    "details": err_text[:1000],
+                    "jobId": fj.id,
+                    "statusCode": 500,
+                    "resolved": False,
+                })
+    except Exception as e:
+        real_stats["dbConnected"] = False
+        real_stats["error"] = str(e)
+
     query = (searchQuery or "").lower()
+    filtered_logs = []
     for entry in raw_logs:
         if category != 'ALL' and entry["category"] != category:
             continue
         if level != 'ALL' and entry["level"] != level:
             continue
         if query:
-            msgMatch = query in (entry.get("message") or "").lower()
-            detailMatch = query in (entry.get("details") or "").lower()
-            sourceMatch = query in (entry.get("source") or "").lower()
-            jobMatch = query in (entry.get("jobId") or "").lower()
-            catMatch = query in (entry.get("category") or "").lower()
-            levelMatch = query in (entry.get("level") or "").lower()
-            if not any([msgMatch, detailMatch, sourceMatch, jobMatch, catMatch, levelMatch]):
+            if query not in (entry.get("message") or "").lower() and query not in (entry.get("details") or "").lower():
                 continue
         filtered_logs.append(entry)
 
-    # Time series points
-    time_series = []
-    points_count = 12 if timeRange == '24h' else (7 if timeRange == '7d' else 30)
-    
-    import math
-    for i in range(points_count - 1, -1, -1):
-        pt_date = now
-        if timeRange == '24h':
-            pt_date = now - timedelta(hours=i*2)
-            label = f"{pt_date.hour:02d}:00"
-        elif timeRange == '7d':
-            pt_date = now - timedelta(days=i)
-            label = pt_date.strftime("%a %m/%d")
-        else:
-            pt_date = now - timedelta(days=i)
-            label = f"{pt_date.month}/{pt_date.day}"
-            
-        base_err = 0
-        base_warn = 0
-        base_info = 0
-
-        time_series.append({
-            "timestamp": pt_date.isoformat(),
-            "formattedTime": label,
-            "errorCount": base_err,
-            "warningCount": base_warn,
-            "infoCount": base_info,
-            "totalCount": base_err + base_warn + base_info,
-        })
-
-    # Category breakdown
-    category_counts = {k: 0 for k in CATEGORY_COLORS.keys()}
-    for entry in filtered_logs:
-        if entry["category"] in category_counts:
-            category_counts[entry["category"]] += 1
-
-    total_cat_logs = sum(category_counts.values()) or 1
-    category_breakdown = []
-    for cat, count in category_counts.items():
-        category_breakdown.append({
-            "category": cat,
-            "count": count,
-            "percentage": round((count / total_cat_logs) * 100, 1),
-            "color": CATEGORY_COLORS.get(cat, "#6b7280")
-        })
-
-    # Summary
-    total_errors = sum(1 for l in filtered_logs if l["level"] in ['error', 'critical'])
-    total_warnings = sum(1 for l in filtered_logs if l["level"] == 'warning')
-    total_logs = len(filtered_logs)
-    error_rate = round((total_errors / total_logs) * 100, 1) if total_logs > 0 else 0
+    total_jobs = real_stats["totalJobs"]
+    failed_count = real_stats["failedJobs"]
+    error_rate = round((failed_count / total_jobs) * 100, 1) if total_jobs > 0 else 0.0
 
     system_status = 'Healthy'
-    if error_rate >= 25 or any(l["level"] == 'critical' and not l["resolved"] for l in filtered_logs):
+    if not real_stats["dbConnected"] or error_rate >= 25:
         system_status = 'Critical'
-    elif error_rate >= 10 or total_errors > 3:
+    elif error_rate >= 10:
         system_status = 'Degraded'
-
-    real_stats = {
-        "dbConnected": True,
-        "totalJobs": 0,
-        "failedJobs": 0,
-        "completedJobs": 0,
-        "totalBatchJobs": 0
-    }
-    try:
-        from backend.data.database import SessionLocal
-        from backend.data.models import Job, BatchJob
-        with SessionLocal() as db:
-            real_stats["totalJobs"] = db.query(Job).count()
-            real_stats["failedJobs"] = db.query(Job).filter(Job.error.isnot(None)).count()
-            real_stats["completedJobs"] = db.query(Job).filter(Job.status == "completed").count()
-            real_stats["totalBatchJobs"] = db.query(BatchJob).count()
-    except Exception as e:
-        real_stats["dbConnected"] = False
-        real_stats["error"] = str(e)
 
     summary = {
         "systemStatus": system_status,
-        "totalLogs": total_logs,
+        "totalLogs": len(filtered_logs),
         "errorRate": error_rate,
-        "totalErrors": total_errors,
-        "totalWarnings": total_warnings,
-        "avgLatencyMs": 148,
-        "activeJobs": 2,
+        "totalErrors": failed_count,
+        "totalWarnings": 0,
+        "avgLatencyMs": avg_gen_ms,
+        "activeJobs": real_stats["activeJobs"],
         "lastUpdated": now.isoformat(),
     }
 
+    category_breakdown = []
+    if filtered_logs:
+        category_breakdown.append({
+            "category": "LLM Generation Error",
+            "count": len(filtered_logs),
+            "percentage": 100.0,
+            "color": CATEGORY_COLORS.get("LLM Generation Error", "#3b82f6"),
+        })
+
     return {
-        "is_mock": True,
         "real_stats": real_stats,
         "summary": summary,
-        "timeSeries": time_series,
+        "timeSeries": [],
         "categoryBreakdown": category_breakdown,
         "logs": filtered_logs,
     }
@@ -305,14 +311,17 @@ class GuideSyncPayload(BaseModel):
     guides: List[dict]
 
 @router.post("/batch/start")
-async def start_batch_pregeneration(req: BatchStartRequest):
+async def start_batch_pregeneration(
+    req: BatchStartRequest,
+    _: bool = Depends(check_admin_secret),
+):
     """유튜브 재생목록 또는 채널에 대한 일괄 사전 생성 작업을 등록하고 백그라운드에서 실행합니다."""
     if not req.url or not req.url.strip():
         raise HTTPException(status_code=400, detail="유튜브 채널 또는 재생목록 URL을 입력해주세요.")
         
     batch_id = f"batch_{uuid.uuid4().hex[:12]}"
     
-    # 1. DB에 배치 작업 생성 (운영 서버 URL 및 시크릿 키 포함)
+    # 1. DB에 배치 작업 생성 (보안상 요청 본문의 임의 remote_url/sync_key는 무시하고 서버 환경변수만 사용)
     create_batch_job(
         batch_id=batch_id,
         url=req.url.strip(),
@@ -320,8 +329,8 @@ async def start_batch_pregeneration(req: BatchStartRequest):
         max_limit=req.max_limit,
         exclude_shorts=req.exclude_shorts,
         force_refresh=req.force_refresh,
-        remote_url=req.remote_url.strip() if req.remote_url else None,
-        sync_key=req.sync_key.strip() if req.sync_key else None
+        remote_url=None,
+        sync_key=None
     )
     
     # 2. 백그라운드 태스크로 즉시 안전하게 실행
@@ -337,7 +346,7 @@ async def start_batch_pregeneration(req: BatchStartRequest):
 
 
 @router.get("/batch/{batch_id}")
-async def get_batch_detail(batch_id: str):
+async def get_batch_detail(batch_id: str, _: bool = Depends(check_admin_secret)):
     """특정 배치 작업의 진행 상황 및 영상별 상태 목록을 조회합니다."""
     batch = get_batch_job(batch_id)
     if not batch:
@@ -350,13 +359,13 @@ async def get_batch_detail(batch_id: str):
     }
 
 @router.get("/batch/list/all")
-async def list_all_batches():
+async def list_all_batches(_: bool = Depends(check_admin_secret)):
     """모든 일괄 사전 생성 배치 목록을 반환합니다."""
     batches = get_all_batch_jobs()
     return {"batches": batches}
 
 @router.post("/batch/{batch_id}/cancel")
-async def cancel_batch(batch_id: str):
+async def cancel_batch(batch_id: str, _: bool = Depends(check_admin_secret)):
     """진행 중인 배치 작업을 중단(취소)합니다."""
     batch = get_batch_job(batch_id)
     if not batch:
@@ -366,16 +375,21 @@ async def cancel_batch(batch_id: str):
     return {"status": "success", "message": "배치 작업이 취소되었습니다."}
 
 @router.post("/batch/{batch_id}/sync")
-async def manual_sync_batch(batch_id: str, req: BatchSyncRequest = BatchSyncRequest()):
+async def manual_sync_batch(
+    batch_id: str,
+    req: BatchSyncRequest = BatchSyncRequest(),
+    _: bool = Depends(check_admin_secret),
+):
     """완료된 배치 가이드 데이터를 운영 서버로 수동 동기화(푸시)합니다."""
     batch = get_batch_job(batch_id)
     if not batch:
         raise HTTPException(status_code=404, detail="배치 작업을 찾을 수 없습니다.")
         
+    # 보안상 요청 본문의 임의 remote_url은 무시하고 서버 PROD_BACKEND_URL만 사용
     result = await sync_batch_to_remote_server(
         batch_id=batch_id,
-        remote_url=req.remote_url,
-        sync_key=req.sync_key
+        remote_url=None,
+        sync_key=None
     )
     return result
 
@@ -393,7 +407,7 @@ async def receive_synced_guides(
         # 시크릿 키가 서버에 설정되어 있지 않으면 보안을 위해 거절
         raise HTTPException(status_code=500, detail="운영 서버에 ADMIN_SYNC_SECRET이 설정되지 않았습니다.")
         
-    if not x_admin_sync_key or x_admin_sync_key.strip() != expected_secret:
+    if not x_admin_sync_key or not hmac.compare_digest(x_admin_sync_key.strip(), expected_secret):
         raise HTTPException(status_code=403, detail="유효하지 않은 X-Admin-Sync-Key 인증 헤더입니다.")
         
     if not payload.guides or len(payload.guides) == 0:
@@ -428,28 +442,23 @@ from backend.services.job_manager import (
 class AdminVerifyRequest(BaseModel):
     secret: str
 
-def check_admin_secret(x_admin_secret: Optional[str] = Header(None, alias="X-Admin-Secret")):
-    expected = os.getenv("ADMIN_SECRET_KEY", "studyguide-admin-2026").strip()
-    if not x_admin_secret or x_admin_secret.strip() != expected:
-        raise HTTPException(status_code=401, detail="관리자 패스코드가 올바르지 않거나 누락되었습니다.")
-    return True
-
 @router.post("/verify")
 async def verify_admin_secret(req: AdminVerifyRequest):
     """클라이언트가 입력한 관리자 패스코드를 검증합니다."""
-    expected = os.getenv("ADMIN_SECRET_KEY", "studyguide-admin-2026").strip()
-    is_valid = bool(req.secret and req.secret.strip() == expected)
+    expected = os.getenv("ADMIN_SECRET_KEY", "").strip()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="관리자 인증 키(ADMIN_SECRET_KEY)가 서버에 설정되지 않았습니다."
+        )
+    is_valid = bool(req.secret and hmac.compare_digest(req.secret.strip(), expected))
     return {"valid": is_valid}
 
 @router.get("/overview")
-async def get_admin_overview(
-    _: bool = Depends(check_admin_secret) if "Depends" in globals() else None,
-    x_admin_secret: Optional[str] = Header(None, alias="X-Admin-Secret")
+def get_admin_overview(
+    _: bool = Depends(check_admin_secret),
 ):
     """시스템 인프라(DB, Redis, Celery) 상태 및 메인 메트릭 요약을 반환합니다."""
-    # 패스코드 확인
-    check_admin_secret(x_admin_secret)
-
     now = datetime.now(timezone.utc)
     today_str = now.strftime("%Y-%m-%d")
 
@@ -538,38 +547,38 @@ async def retry_admin_job(
     job_id: str,
     x_admin_secret: Optional[str] = Header(None, alias="X-Admin-Secret")
 ):
-    """실패한 작업을 리셋하고 Celery 파이프라인에 재인입합니다."""
+    """실패한 작업을 검증 후 리셋하고 원래 프리셋으로 파이프라인에 재인입합니다 (P1-03)."""
     check_admin_secret(x_admin_secret)
-    job_info = retry_job(job_id)
+    try:
+        job_info = retry_job(job_id)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
     if not job_info:
         raise HTTPException(status_code=404, detail="해당 작업을 찾을 수 없습니다.")
 
     url = job_info.get("url")
-    if not url:
-        raise HTTPException(status_code=400, detail="작업에 등록된 URL 정보가 없어 재시도할 수 없습니다.")
+    saved_payload = job_info.get("request_payload") or {}
+    retry_request_data = {
+        "url": url,
+        "provider": saved_payload.get("provider") or "Google Gemini",
+        "length_preset": saved_payload.get("length_preset") or "아주 상세하게",
+        "analogy_preset": saved_payload.get("analogy_preset") or "풍부한 비유",
+        "learner_profile": saved_payload.get("learner_profile") or "",
+        "pdf_parsing_method": saved_payload.get("pdf_parsing_method") or "basic",
+        "force_refresh": bool(saved_payload.get("force_refresh", False)),
+        "user_id": job_info.get("user_id"),
+    }
 
-    # Celery 작업 비동기 재발행
-    try:
-        from backend.services.tasks import celery_generate_guide_task
-        celery_generate_guide_task.delay(
-            job_id=job_id,
-            request_data={
-                "url": url,
-                "provider": "Google Gemini",
-                "length_preset": "아주 상세하게",
-                "analogy_preset": "풍부한 비유",
-                "user_id": job_info.get("user_id")
-            },
-            file_paths=None
-        )
-    except Exception as e:
-        # Celery 연결 실패 시 알림
-        return {
-            "status": "partial_success",
-            "message": f"작업 상태는 pending으로 리셋되었으나 Celery 큐 인입 실패: {str(e)}"
-        }
+    from backend.routers.guide import dispatch_guide_job
+    mode = await dispatch_guide_job(job_id=job_id, request_data=retry_request_data, file_paths=None)
 
-    return {"status": "success", "message": f"작업 {job_id}가 재시도 대기열에 등록되었습니다."}
+    return {
+        "status": "success",
+        "dispatch_mode": mode,
+        "request_data": retry_request_data,
+        "message": f"작업 {job_id}가 재시도 대기열({mode})에 등록되었습니다.",
+    }
 
 @router.post("/jobs/{job_id}/cancel")
 async def cancel_admin_job(

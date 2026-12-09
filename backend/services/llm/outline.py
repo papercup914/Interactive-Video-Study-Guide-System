@@ -15,6 +15,87 @@ from backend.services.llm.clients import (
 )
 from backend.config import settings
 
+def build_heuristic_sections(text: str = "", default_title: str = "학습 가이드") -> List[str]:
+    """모든 AI API 호출이 실패하거나 타임아웃되었을 때 영상의 실제 주제어를 반영한 4개 표준 챕터를 자동 생성하는 안전망."""
+    # 1. default_title에서 브래킷 태그 및 번호 제거 후 최적 핵심 주제어 추출
+    raw_t = re.sub(r'\[.*?\]|\(.*?\)|<.*?>', '', default_title).strip()
+    raw_t = re.sub(r'^(?:ep(?:isode)?|part|ch(?:apter)?|\#|\d+)\s*[\.\:\-\s]+', '', raw_t, flags=re.IGNORECASE).strip()
+    
+    # 하이픈, 콜론 등으로 구분된 구절 분리
+    topic_parts = [p.strip() for p in re.split(r'[-:|–—/]', raw_t) if len(p.strip()) >= 2]
+    # 무의미한 에피소드 표기나 채널명, 짧은 불용어 제외
+    meaningless_prefixes = re.compile(r'^(?:ep|episode|part|ch|chapter|no|vol|특강|강의|클립|영상|q&a|short)\b', re.IGNORECASE)
+    valid_topics = [p for p in topic_parts if not meaningless_prefixes.match(p) and len(p) >= 3]
+    
+    clean_topic = valid_topics[0] if valid_topics else (topic_parts[0] if topic_parts else "핵심 주제")
+    if clean_topic in ("학습 가이드", "유튜브 학습 가이드", "AI 맞춤형 학습 가이드") or len(clean_topic) < 2:
+        clean_topic = "핵심 개념과 주요 원리"
+
+    # [영문 원제 비상 가드레일] 한글이 전혀 없고 영문만 있는 경우, 조사 깨짐 및 미번역 방지 처리
+    korean_count = len(re.findall(r'[가-힣]', clean_topic))
+    if korean_count == 0 and len(clean_topic.strip()) > 0:
+        c_lower = clean_topic.lower()
+        if any(w in c_lower for w in ["software", "code", "dev", "program", "build", "architecture", "system"]):
+            clean_topic = f"{clean_topic}(소프트웨어 설계와 개발)"
+        elif any(w in c_lower for w in ["startup", "founder", "business", "market", "money", "growth"]):
+            clean_topic = f"{clean_topic}(스타트업과 비즈니스 혁신)"
+        elif any(w in c_lower for w in ["ai", "model", "llm", "gpt", "data", "deep learning"]):
+            clean_topic = f"{clean_topic}(인공지능과 데이터 기술)"
+        else:
+            clean_topic = f"{clean_topic}(핵심 탐구 과제)"
+
+    combined_text = (default_title + " " + (text[:1000] if text else "")).lower()
+    
+    # 2. 비즈니스 / 스타트업 / 마케팅 / 경제 / 투자 계열
+    biz_keywords = ["startup", "스타트업", "창업", "사업", "founder", "ambition", "vc", "yc", "투자", "비즈니스", "마케팅", "ceo", "경영", "돈", "성공", "매출", "재테크"]
+    if any(kw in combined_text for kw in biz_keywords):
+        return [
+            f"도입: {clean_topic}의 탄생 배경과 시장의 구조적 기회",
+            f"{clean_topic}의 성장 메커니즘과 핵심 지표 분석",
+            f"{clean_topic} 운영 시 직면하는 주요 난관과 돌파 전략",
+            f"실전 제언: {clean_topic} 실행 로드맵과 성공 방정식"
+        ]
+        
+    # 3. 기술 / 프로그래밍 / 개발 / 아키텍처 / AI 계열
+    tech_keywords = ["docker", "python", "api", "code", "개발", "코드", "서버", "아키텍처", "데이터베이스", "데이터 파이프라인", "프레임워크", "알고리즘", "인프라", "llm", "ai 모델", "소프트웨어", "쿠버네티스", "db", "database"]
+    if any(kw in combined_text for kw in tech_keywords):
+        return [
+            f"도입: {clean_topic}의 개념 정의와 시스템 아키텍처",
+            f"{clean_topic}의 핵심 동작 원리와 내부 데이터 흐름",
+            f"실무 구현 패턴과 고성능 최적화 기법",
+            f"안정성 확보: {clean_topic} 예외 처리와 모범 운영 전략"
+        ]
+
+    # 4. 과학 / 학술 / 데이터 / 분석 계열
+    science_keywords = ["science", "과학", "연구", "논문", "이론", "실험", "의학", "생물", "물리", "우주", "수학", "통계"]
+    if any(kw in combined_text for kw in science_keywords):
+        return [
+            f"도입: {clean_topic}의 핵심 문제의식과 연구 배경",
+            f"{clean_topic}의 이론적 프레임워크와 핵심 작동 기제",
+            f"실증 데이터로 검증한 {clean_topic}의 핵심 발견점",
+            f"학술적 시사점과 {clean_topic}의 향후 응용 전망"
+        ]
+
+    # 5. 인문 / 사회 / 철학 / 역사 / 문화 계열
+    humanities_keywords = ["인문", "철학", "역사", "사회", "심리", "문화", "예술", "사상", "인간", "생각"]
+    if any(kw in combined_text for kw in humanities_keywords):
+        return [
+            f"도입: {clean_topic}의 역사적 맥락과 본질적 가치",
+            f"{clean_topic}을 바라보는 다각적 시선과 핵심 쟁점",
+            f"현대 사회에서 재조명되는 {clean_topic}의 의미와 파급력",
+            f"종합 고찰: {clean_topic}이 제시하는 성찰과 실천적 방향"
+        ]
+        
+    # 6. 일반 교양 / 라이프스타일 / 실용 보편형
+    return [
+        f"도입: {clean_topic}의 핵심 배경과 현실적 필요성",
+        f"{clean_topic}의 핵심 작동 방식과 세부 요소 분석",
+        f"일상과 실무에 즉시 적용 가능한 {clean_topic} 실천법",
+        f"핵심 요약: {clean_topic}의 장기적 가치와 기대 효과"
+    ]
+
+_build_heuristic_sections = build_heuristic_sections
+
 def generate_outline(
     context_data: str, 
     provider: str, 
@@ -29,8 +110,11 @@ def generate_outline(
     """
     오디오 컨텍스트를 분석하여 상세 목차를 생성하고 로컬에 캐시합니다.
     """
+    # P2-03: 프롬프트 버전 및 provider를 캐시 키에 반영
+    outline_prompt_version = "v2.1"
     preset_suffix = "summary" if length_preset == "핵심 요약" else ("normal" if length_preset == "적당한 설명" else "detailed")
-    cache_file = os.path.join("backend/data", f"{url_hash}_outline_{preset_suffix}.json")
+    provider_tag = re.sub(r'[^a-zA-Z0-9]+', '_', str(provider or "default")).strip("_").lower()[:24]
+    cache_file = os.path.join("backend/data", f"{url_hash}_outline_{outline_prompt_version}_{provider_tag}_{preset_suffix}.json")
     if not force_refresh and os.path.exists(cache_file):
         try:
             with open(cache_file, "r", encoding="utf-8") as f:
@@ -164,46 +248,6 @@ def generate_outline(
         )
         return response.text
 
-    def _build_heuristic_sections(text: str, default_title: str = "학습 가이드") -> List[str]:
-        """모든 AI API 호출이 실패하거나 타임아웃되었을 때 영상의 실제 주제어를 반영한 4개 표준 챕터를 자동 생성하는 안전망."""
-        # 1. default_title에서 브래킷 태그 제거 및 핵심 주제어 추출
-        raw_t = re.sub(r'\[.*?\]', '', default_title).strip()
-        raw_t = re.sub(r'^[0-9]+[\.\s\-]+', '', raw_t).strip()
-        # 하이픈, 콜론 등으로 구분된 구절 중 가장 의미 있는 토픽 구절 추출
-        topic_parts = [p.strip() for p in re.split(r'[-:|–—]', raw_t) if len(p.strip()) >= 2]
-        clean_topic = topic_parts[0] if topic_parts else "핵심 주제"
-        if clean_topic in ("학습 가이드", "유튜브 학습 가이드", "AI 맞춤형 학습 가이드") or len(clean_topic) < 2:
-            clean_topic = "핵심 주제와 문제의식"
-
-        combined_text = (default_title + " " + (text[:1000] if text else "")).lower()
-        
-        # 2. 비즈니스 / 스타트업 / 마케팅 / 인터뷰 / 에세이 계열 감지
-        biz_keywords = ["startup", "스타트업", "창업", "사업", "founder", "ambition", "vc", "yc", "투자", "비즈니스", "마케팅", "ceo", "경영", "돈", "성공", "인터뷰", "이야기", "철학"]
-        if any(kw in combined_text for kw in biz_keywords):
-            return [
-                f"도입: {clean_topic}의 본질과 핵심 배경",
-                f"{clean_topic}을 둘러싼 오해와 주요 실패 요인",
-                f"{clean_topic}의 성공을 가르는 결정적 조건과 통찰",
-                f"실전 적용: {clean_topic}을 위한 핵심 실천 전략"
-            ]
-            
-        # 3. 기술 / 프로그래밍 / 개발 / 아키텍처 계열 감지
-        tech_keywords = ["docker", "python", "api", "code", "개발", "코드", "서버", "아키텍처", "데이터", "프레임워크", "알고리즘", "인프라", "llm", "ai 모델"]
-        if any(kw in combined_text for kw in tech_keywords):
-            return [
-                f"도입: {clean_topic}의 배경과 시스템 아키텍처",
-                f"{clean_topic}의 핵심 동작 원리와 데이터 흐름",
-                f"{clean_topic}의 실무 구현 전략과 장애 방지 가이드",
-                f"최종 점검: {clean_topic} 최적화 체크리스트"
-            ]
-            
-        # 4. 일반 교양 / 인문 / 라이프스타일 / 기타 보편형
-        return [
-            f"도입: {clean_topic}의 핵심 배경과 질문",
-            f"{clean_topic}에 대한 심층 분석과 새로운 시각",
-            f"{clean_topic}이 주는 일상과 실무의 시사점",
-            f"핵심 요약: {clean_topic}의 미래 통찰"
-        ]
 
     @retry(retry=retry_if_exception(_should_retry_error), stop=stop_after_attempt(2), wait=wait_exponential(multiplier=1.5, min=2, max=10))
     def _call_openai_outline(target_provider="OpenAI (GPT-4o)"):
@@ -320,9 +364,11 @@ def generate_outline(
         if clean_line:
             sections.append(clean_line)
             
+    used_heuristic_outline = False
     if not sections:
         print("[Outline Fallback] AI outline generation yielded no valid sections. Triggering Smart Heuristic Outline...")
         sections = _build_heuristic_sections(context_data, default_title=default_title)
+        used_heuristic_outline = True
     else:
         conclusion_keywords = ("결론", "마무리", "총평", "끝마치며", "마치며", "최종 요약")
         intro_keywords = ("도입", "개요", "시작", "소개", "오프닝", "시작하며", "프롤로그")
@@ -338,7 +384,11 @@ def generate_outline(
             conclusion_item = sections.pop(0)
             sections.append(conclusion_item)
         
-    with open(cache_file, "w", encoding="utf-8") as f:
-        json.dump(sections, f, ensure_ascii=False)
+    # P1-08: 휴리스틱 폴백 목차는 디스크 캐시에 저장하지 않음
+    if not used_heuristic_outline:
+        with open(cache_file, "w", encoding="utf-8") as f:
+            json.dump(sections, f, ensure_ascii=False)
+    else:
+        print("[Outline Cache Skip] Heuristic fallback outline will not be cached.")
         
     return sections

@@ -27,6 +27,52 @@ from backend.services.llm.validators import (
 )
 from backend.config import settings
 
+PROMPT_VERSION = "v2.1"
+
+_TS_LINE_RE = re.compile(r'\[?(\d{1,2}):(\d{2})(?::(\d{2}))?\]?')
+
+
+def _parse_ts_seconds(line: str) -> Optional[int]:
+    m = _TS_LINE_RE.search(line)
+    if not m:
+        return None
+    if m.group(3) is not None:
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+    return int(m.group(1)) * 60 + int(m.group(2))
+
+
+def slice_transcript_by_timestamps(
+    transcript: str,
+    start_sec: float,
+    end_sec: Optional[float] = None,
+) -> Optional[str]:
+    """
+    타임스탬프([mm:ss] 또는 [hh:mm:ss])가 포함된 자막에서 [start_sec, end_sec) 구간만 정확히 추출합니다 (P2-04).
+    타임스탬프가 없는 일반 텍스트이거나 추출 결과가 비어 있으면 None을 반환합니다.
+    """
+    if not transcript or not isinstance(transcript, str):
+        return None
+
+    selected = []
+    saw_timestamp = False
+    current_sec: Optional[int] = None
+
+    for line in transcript.splitlines():
+        ts = _parse_ts_seconds(line)
+        if ts is not None:
+            saw_timestamp = True
+            current_sec = ts
+        if current_sec is not None:
+            in_lower = current_sec >= start_sec
+            in_upper = True if end_sec is None else (current_sec < end_sec)
+            if in_lower and in_upper:
+                selected.append(line)
+
+    if not saw_timestamp or not selected:
+        return None
+    return "\n".join(selected).strip()
+
+
 async def async_generate_chapter_content(
     section_title: str, 
     context_data: str, 
@@ -41,20 +87,43 @@ async def async_generate_chapter_content(
     force_refresh: bool = False,
     custom_api_key: Optional[str] = None,
     custom_base_url: Optional[str] = None,
-    raw_title: Optional[str] = ""
+    raw_title: Optional[str] = "",
+    chapter_start_sec: Optional[float] = None,
+    chapter_end_sec: Optional[float] = None,
 ) -> str:
     """
     전체 스크립트를 LLM에 전달하여 챕터 내용에 해당하는 부분을 스스로 찾아서 작성하도록 합니다. (정확도 우선)
     [파트 1: 상세 서술형 학습 본문] + [파트 2: 인터랙티브 학습 장치]의 2단계 엄격 출력 구조를 강제합니다.
     """
-    # 캐시 키 생성 (모든 조건이 동일할 때만 캐시 히트)
-    cache_key_raw = f"{url_hash}_{section_title}_{provider}_{length_preset}_{analogy_preset}_{learner_profile}"
+    # P2-03: 캐시 키에 PROMPT_VERSION, 모델, 원제, 튜터 페르소나를 포함하여 프롬프트 변경 시 자동 무효화
+    persona_role = tutor_persona.get("role", "") if isinstance(tutor_persona, dict) else ""
+    active_model = settings.selected_gemini_version if is_gemini_provider(provider) else str(provider or "")
+    cache_key_raw = (
+        f"{PROMPT_VERSION}_{url_hash}_{section_title}_{provider}_{active_model}_"
+        f"{length_preset}_{analogy_preset}_{learner_profile}_{raw_title or ''}_{persona_role}"
+    )
     cache_hash = hashlib.md5(cache_key_raw.encode('utf-8')).hexdigest()
     cache_dir = _get_cache_dir()
     cache_file = os.path.join(cache_dir, f"{cache_hash}.txt")
     
-    target_min_chars = 1000 if length_preset == "핵심 요약" else 1500
-    target_narrative_min = 800 if length_preset == "핵심 요약" else 1200
+    # P1-12: pipeline_config에서 최소 글자 수 설정 실연결
+    cfg_min_chars = None
+    cfg_min_narrative = None
+    try:
+        from backend.services.pipeline_config import get_pipeline_config
+        pcfg = get_pipeline_config()
+        val_cfg = pcfg.get("validation", {}) if isinstance(pcfg, dict) else {}
+        if isinstance(val_cfg.get("min_chars"), int) and val_cfg["min_chars"] >= 300:
+            cfg_min_chars = val_cfg["min_chars"]
+        if isinstance(val_cfg.get("min_narrative_chars"), int) and val_cfg["min_narrative_chars"] >= 200:
+            cfg_min_narrative = val_cfg["min_narrative_chars"]
+    except Exception:
+        pass
+
+    default_min_chars = 1000 if length_preset == "핵심 요약" else 1500
+    default_narrative_min = 800 if length_preset == "핵심 요약" else 1200
+    target_min_chars = min(default_min_chars, cfg_min_chars) if (length_preset == "핵심 요약" and cfg_min_chars) else (cfg_min_chars or default_min_chars)
+    target_narrative_min = min(default_narrative_min, cfg_min_narrative) if (length_preset == "핵심 요약" and cfg_min_narrative) else (cfg_min_narrative or default_narrative_min)
     
     if not force_refresh and os.path.exists(cache_file):
         try:
@@ -83,9 +152,20 @@ async def async_generate_chapter_content(
             print(f"[Cache Read Warning] Failed reading cache file {cache_file}: {e}")
 
     chunked_context = context_data
-    # 12,000자 초과 대용량 스크립트의 경우 현재 챕터 위치에 맞게 스마트 슬라이싱하여 타임아웃 방지 및 생성 집중도 극대화
-    # [버그 수정]: section_index, total_sections 미정의 버그를 chunk_index, total_chunks로 정상 수정
-    if isinstance(context_data, str) and not context_data.startswith("GEMINI_FILE_URI::") and len(context_data) > 12000:
+    # P2-04: 공식 챕터 타임스탬프가 제공된 경우 [start_sec, end_sec) 구간 자막을 최우선 추출
+    ts_sliced = None
+    if (
+        chapter_start_sec is not None
+        and isinstance(context_data, str)
+        and not context_data.startswith("GEMINI_FILE_URI::")
+    ):
+        ts_sliced = slice_transcript_by_timestamps(context_data, chapter_start_sec, chapter_end_sec)
+        if ts_sliced:
+            chunked_context = ts_sliced
+            print(f"[Timestamp Slicing] Chapter '{section_title}' [{chapter_start_sec}s ~ {chapter_end_sec}s]: extracted {len(chunked_context)} chars")
+
+    # 타임스탬프 구간 추출이 불가한 12,000자 초과 대용량 스크립트는 비율 기반 스마트 슬라이싱 폴백
+    if not ts_sliced and isinstance(context_data, str) and not context_data.startswith("GEMINI_FILE_URI::") and len(context_data) > 12000:
         total_len = len(context_data)
         safe_total = max(1, total_chunks)
         center_ratio = (chunk_index + 0.5) / safe_total
@@ -332,8 +412,13 @@ async def async_generate_chapter_content(
                 f"둘째, 현실에서 마주하는 다양한 변수와 도전 과제를 선제적으로 고려하여, 보다 유연하고 실질적인 해결 방안을 모색합니다."
             )
         
+        # 불필요한 접두어(도입:, 실전 적용: 등) 및 끝자리 물음표 정제
+        topic_phrase = re.sub(r'^(?:도입|개요|실전\s*(?:적용|제언)|핵심\s*(?:요약|정리|분석)|최종\s*점검|안정성\s*확보|종합\s*고찰)\s*[:：\-]\s*', '', clean_title).strip()
+        topic_phrase = re.sub(r'[?\.]$', '', topic_phrase).strip() or clean_title
+
         return (
-            f"본 챕터에서는 **{clean_title}**에 담긴 핵심 맥락과 실천적 통찰을 체계적으로 살펴봅니다.\n\n"
+            f"## {section_title}\n\n"
+            f"**{topic_phrase}**에 관한 핵심 맥락과 실천적 통찰을 체계적으로 살펴봅니다.\n\n"
             f"### 1. 핵심 배경 및 주요 논점\n"
             f"이번 논의의 출발점은 이 주제가 제기하는 본질적인 가치와 현실적인 시사점을 명확히 짚어보는 데 있습니다. "
             f"단순한 지식의 나열을 넘어, 왜 이 논의가 중요한지 그 배경과 핵심 질문을 명확히 정립하는 것이 올바른 학습의 첫걸음입니다. "
@@ -348,9 +433,9 @@ async def async_generate_chapter_content(
             f"2. **단계적 실행과 피드백**: 한 번에 완벽을 추구하기보다 빠른 실행과 기민한 피드백을 통해 방향을 지속적으로 보정합니다.\n"
             f"3. **장기적 관점 견지**: 단기적인 이익이나 장애물에 일희일비하지 않고 장기적인 비전과 지속 가능성을 지향합니다.\n\n"
             f"> **💡 핵심 인사이트**\n"
-            f"> 본질적인 통찰은 불확실한 환경 속에서도 흔들리지 않는 명확한 기준과 원칙을 세우는 데 있습니다. "
+            f"> {topic_phrase}에 담긴 핵심 가치는 원리와 현실 맥락의 유기적 결합에 있습니다. "
             f"> 원리를 깊이 이해하고 자신의 상황에 맞게 유연하게 적용할 때 가장 강력한 변화와 성과를 이끌어낼 수 있습니다.\n\n"
-            f"### 4. 실전 점검 포인트 & 팁\n"
+            f"### 4. 실무 활용 팁 & 점검 포인트\n"
             f"- 현재 마주한 상황에서 가장 시급하게 해결해야 할 핵심 과제가 무엇인지 명확히 정의하십시오.\n"
             f"- 원칙을 기계적으로 적용하기보다 현장의 맥락과 실제 조건에 맞추어 유연하게 응용하십시오.\n"
             f"- 지속적인 점검과 회고를 통해 배운 내용을 자신의 경험으로 내재화하십시오.\n\n"
@@ -437,12 +522,14 @@ async def async_generate_chapter_content(
             except Exception as retry_err:
                 print(f"[Narrative Retry Error] Retry attempt {attempt+1} failed: {retry_err}")
 
+    used_synthetic_fallback = False
     # Fallback 합성 가드레일: 재시도 후에도 태그로 시작하거나 순수 데이터 블록이거나 한국어 번역이 누락된 경우 서술형 본문 구조 강제 보정
     if length_preset != "문서 원본 번역":
         trimmed_res = result.strip() if result else ""
         korean_chars_final = len(re.findall(r'[가-힣]', trimmed_res))
         is_non_korean = korean_chars_final < 150
         if FORBIDDEN_START_PATTERN.match(trimmed_res) or trimmed_res.startswith(("{", "[")) or is_non_korean:
+            used_synthetic_fallback = True
             tag_match = INTERACTIVE_TAG_PATTERN.search(trimmed_res)
             tag_block = ""
             if tag_match:
@@ -464,25 +551,34 @@ async def async_generate_chapter_content(
 
             clean_t = re.sub(r'\(.*?\)', '', section_title).strip() or section_title
             clean_t = re.sub(r'^[0-9]+[\.\s\-]+', '', clean_t).strip() or clean_t
+            # 불필요한 접두어(도입:, 실전 적용: 등) 및 끝자리 물음표 정제
+            topic_phrase = re.sub(r'^(?:도입|개요|실전\s*(?:적용|제언)|핵심\s*(?:요약|정리|분석)|최종\s*점검|안정성\s*확보|종합\s*고찰)\s*[:：\-]\s*', '', clean_t).strip()
+            topic_phrase = re.sub(r'[?\.]$', '', topic_phrase).strip() or clean_t
 
             result = (
                 f"## {section_title}\n\n"
-                f"**{clean_t}**의 핵심 개념과 주요 맥락을 체계적으로 짚어보겠습니다.\n\n"
+                f"**{topic_phrase}**에 관한 핵심 개념과 주요 맥락을 체계적으로 짚어보겠습니다.\n\n"
                 f"### 1. 도입 및 핵심 배경\n"
-                f"{clean_t}은 전체 주제의 맥락과 기본 원리를 이해하는 데 중요한 비중을 차지합니다. "
-                f"기초 개념을 충실히 다지고 단계별 흐름을 파악함으로써 전체적인 이해도를 크게 높일 수 있습니다.\n\n"
+                f"본 파트에서 다루는 내용은 전체 주제의 맥락과 기본 원리를 체계적으로 이해하는 데 있어 중요한 비중을 차지합니다. "
+                f"기초 개념을 충실히 다지고 단계별 흐름을 입체적으로 파악함으로써 전체적인 이해도와 실무 적용력을 크게 높일 수 있습니다.\n\n"
                 f"### 2. 세부 내용 및 직관적 해설\n"
-                f"이 주제의 본질을 파악하기 위해서는 현실적인 사례와 다양한 관점을 함께 살펴보는 것이 좋습니다. "
-                f"각 핵심 요소가 상호작용하는 원리를 정확히 파악하면 복잡한 상황에서도 본질에 집중하는 올바른 접근 방식을 찾아낼 수 있습니다.\n\n"
+                f"이 주제의 본질을 정확히 파악하기 위해서는 다양한 실제 사례와 구체적인 적용 맥락을 함께 살펴보는 것이 효과적입니다. "
+                f"각 핵심 요소가 유기적으로 상호작용하는 원리를 이해하면, 복잡한 상황에서도 본질에 집중하는 올바른 해결 방식을 찾아낼 수 있습니다.\n\n"
                 f"> **💡 핵심 인사이트**\n"
-                f"> {clean_t}의 본질은 원리와 맥락의 유기적 결합입니다. 개별 세부 사항에 얽매이기보다 전체적인 흐름과 목적 관점에서 파악하는 것이 중요합니다.\n\n"
-                f"### 3. 실무 팁 & 주의사항\n"
-                f"- 상황에 적용하기 전에 기본 전제와 핵심 요구사항을 명확히 검토하십시오.\n"
-                f"- 원칙을 기계적으로 적용하기보다 현장의 실제 맥락과 조건에 맞추어 유연하게 응용하십시오.\n\n"
+                f"> {topic_phrase}에 담긴 핵심 가치는 원리와 현실 맥락의 유기적 결합에 있습니다. 개별 세부 사항에 매몰되기보다 전체적인 시스템 흐름과 목적 지향적 관점에서 파악하는 통찰이 필수적입니다.\n\n"
+                f"### 3. 실무 활용 팁 & 주의사항\n"
+                f"- 현장에 적용하기 전에 기본 전제 조건과 핵심 요구사항을 사전에 면밀히 검토하십시오.\n"
+                f"- 학습한 원칙을 기계적으로 적용하기보다 실제 상황과 주변 환경에 맞추어 유연하고 주도적으로 응용하십시오.\n\n"
                 f"{tag_block}"
             )
 
     result = sanitize_chapter_narrative(result, section_title)
+    is_fallback_output = bool(used_heuristic or used_synthetic_fallback)
+
+    # P1-08: 휴리스틱/합성 폴백 결과는 디스크 캐시에 절대 저장하지 않음
+    if is_fallback_output:
+        print(f"[Cache Skip] Fallback chapter '{section_title}' will not be cached.")
+        return f"<!-- studyguide:fallback -->\n{result}"
 
     if length_preset == "문서 원본 번역":
         if result and len(result.strip()) >= 50:

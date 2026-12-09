@@ -304,9 +304,9 @@ class TestCacheAutoInvalidation(unittest.TestCase):
 
 
 class TestChapterGenerationPipeline(unittest.IsolatedAsyncioTestCase):
-    @patch("backend.services.llm.safe_gemini_generate_content")
-    @patch("backend.services.llm.get_gemini_client")
-    @patch("backend.services.llm._get_cache_dir")
+    @patch("backend.services.llm.chapter.safe_gemini_generate_content")
+    @patch("backend.services.llm.chapter.get_gemini_client")
+    @patch("backend.services.llm.chapter._get_cache_dir")
     async def test_auto_retry_recovers_from_tag_only_output(self, mock_cache_dir, mock_get_client, mock_generate):
         """1차 시도에서 tag-only가 나오면 자동 재시도하여 정상 서술형 본문으로 복구 및 캐시 저장"""
         temp_cache_dir = tempfile.mkdtemp()
@@ -345,9 +345,9 @@ class TestChapterGenerationPipeline(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(temp_cache_dir, ignore_errors=True)
 
-    @patch("backend.services.llm.safe_gemini_generate_content")
-    @patch("backend.services.llm.get_gemini_client")
-    @patch("backend.services.llm._get_cache_dir")
+    @patch("backend.services.llm.chapter.safe_gemini_generate_content")
+    @patch("backend.services.llm.chapter.get_gemini_client")
+    @patch("backend.services.llm.chapter._get_cache_dir")
     async def test_auto_retry_recovers_from_code_fenced_json(self, mock_cache_dir, mock_get_client, mock_generate):
         """1차 시도에서 code-fenced json이 나오면 자동 재시도하여 정상 서술형 본문으로 복구"""
         temp_cache_dir = tempfile.mkdtemp()
@@ -378,9 +378,9 @@ class TestChapterGenerationPipeline(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(temp_cache_dir, ignore_errors=True)
 
-    @patch("backend.services.llm.safe_gemini_generate_content")
-    @patch("backend.services.llm.get_gemini_client")
-    @patch("backend.services.llm._get_cache_dir")
+    @patch("backend.services.llm.chapter.safe_gemini_generate_content")
+    @patch("backend.services.llm.chapter.get_gemini_client")
+    @patch("backend.services.llm.chapter._get_cache_dir")
     async def test_multi_chapter_karpathy_simulation(self, mock_cache_dir, mock_get_client, mock_generate):
         """Karpathy 2시간 강의 시뮬레이션: 전 챕터가 1,500자 이상 서술형 본문을 포함하며 태그로 시작하지 않음 검증"""
         temp_cache_dir = tempfile.mkdtemp()
@@ -426,9 +426,9 @@ class TestChapterGenerationPipeline(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(temp_cache_dir, ignore_errors=True)
 
-    @patch("backend.services.llm.safe_gemini_generate_content")
-    @patch("backend.services.llm.get_gemini_client")
-    @patch("backend.services.llm._get_cache_dir")
+    @patch("backend.services.llm.chapter.safe_gemini_generate_content")
+    @patch("backend.services.llm.chapter.get_gemini_client")
+    @patch("backend.services.llm.chapter._get_cache_dir")
     async def test_detailed_preset_invalidates_short_summary_cache(self, mock_cache_dir, mock_get_client, mock_generate):
         """'아주 상세하게' 프리셋 요청 시 1,000~1,499자의 부족한 캐시 파일은 무효화하고 1,500자 이상으로 재성성 검증"""
         import hashlib
@@ -480,9 +480,9 @@ class TestChapterGenerationPipeline(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(temp_cache_dir, ignore_errors=True)
 
-    @patch("backend.services.llm.safe_gemini_generate_content")
-    @patch("backend.services.llm.get_gemini_client")
-    @patch("backend.services.llm._get_cache_dir")
+    @patch("backend.services.llm.chapter.safe_gemini_generate_content")
+    @patch("backend.services.llm.chapter.get_gemini_client")
+    @patch("backend.services.llm.chapter._get_cache_dir")
     async def test_persistent_tag_only_output_fallback_synthesis(self, mock_cache_dir, mock_get_client, mock_generate):
         """3회 재시도 모두 tag-only로 실패하더라도 최종 결과물이 마크다운 서술형 본문으로 안전하게 합성되어 반환됨을 검증 (AC: Zero chapters start with tags)"""
         temp_cache_dir = tempfile.mkdtemp()
@@ -514,9 +514,9 @@ class TestChapterGenerationPipeline(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(temp_cache_dir, ignore_errors=True)
 
-    @patch("backend.services.llm.safe_gemini_generate_content")
-    @patch("backend.services.llm.get_gemini_client")
-    @patch("backend.services.llm._get_cache_dir")
+    @patch("backend.services.llm.chapter.safe_gemini_generate_content")
+    @patch("backend.services.llm.chapter.get_gemini_client")
+    @patch("backend.services.llm.chapter._get_cache_dir")
     async def test_multilingual_transcript_prompt_directive(self, mock_cache_dir, mock_get_client, mock_generate):
         """영어/외국어 스크립트 전달 시 프롬프트에 100% 한국어 번역 및 서술형 가이드 지침이 포함되는지 검증"""
         temp_cache_dir = tempfile.mkdtemp()
@@ -548,6 +548,24 @@ class TestChapterGenerationPipeline(unittest.IsolatedAsyncioTestCase):
 
 
 class TestNarrativeBoundaryValueAnalysis(unittest.TestCase):
+    def _make_varied_korean_filler(self, target_len: int) -> str:
+        """P1-06 반복 텍스트 스팸 필터를 통과하는 자연스러운 어휘 기반 경계값 테스트용 본문 생성"""
+        vocab = [
+            "알고리즘", "아키텍처", "데이터베이스", "트랜잭션", "인덱스", "메모리", "캐싱",
+            "병렬처리", "스케줄러", "컨테이너", "네트워크", "프로토콜", "직렬화", "검증기",
+            "파이프라인", "컴파일러", "최적화", "분산시스템", "일관성", "가용성", "지연시간",
+            "처리량", "부하분산", "장애복구", "관측가능성", "로깅", "메트릭", "추적성",
+        ]
+        parts = []
+        idx = 0
+        total = 0
+        while total < target_len:
+            word = f"{vocab[idx % len(vocab)]}{idx} "
+            parts.append(word)
+            total += len(word)
+            idx += 1
+        return "".join(parts)[:target_len]
+
     def test_exact_character_count_boundaries_summary_preset(self):
         """핵심 요약 프리셋 경계값 테스트: 999자 거부 vs 1000자 통과"""
         header = "# 요약 제목\n\n"
@@ -555,14 +573,14 @@ class TestNarrativeBoundaryValueAnalysis(unittest.TestCase):
         
         # 본문 길이를 조절하여 전체 길이 999자 생성 (tag 길이 포함)
         filler_len_999 = 999 - len(header) - len(tag)
-        body_999 = header + ("가" * filler_len_999) + tag
+        body_999 = header + self._make_varied_korean_filler(filler_len_999) + tag
         self.assertEqual(len(body_999), 999)
         is_valid_999, _ = validate_chapter_narrative(body_999, min_chars=1000, min_narrative_chars=800)
         self.assertFalse(is_valid_999, "999자는 1000자 최소 기준에 미달하므로 거부되어야 함")
 
         # 본문 길이를 조절하여 전체 길이 1000자 생성 (narrative 분량 850자 이상)
         filler_len_1000 = 1000 - len(header) - len(tag)
-        body_1000 = header + ("가" * filler_len_1000) + tag
+        body_1000 = header + self._make_varied_korean_filler(filler_len_1000) + tag
         self.assertEqual(len(body_1000), 1000)
         is_valid_1000, _ = validate_chapter_narrative(body_1000, min_chars=1000, min_narrative_chars=800)
         self.assertTrue(is_valid_1000, "1000자는 1000자 최소 기준을 만족하므로 통과해야 함")
@@ -573,13 +591,13 @@ class TestNarrativeBoundaryValueAnalysis(unittest.TestCase):
         tag = "\n\n<feynman>\n{\"tag_team_scenario\":\"s\",\"target_persona\":\"p\",\"initial_ai_message\":\"m\",\"concept_summary\":\"c\"}\n</feynman>"
         
         filler_len_1499 = 1499 - len(header) - len(tag)
-        body_1499 = header + ("가" * filler_len_1499) + tag
+        body_1499 = header + self._make_varied_korean_filler(filler_len_1499) + tag
         self.assertEqual(len(body_1499), 1499)
         is_valid_1499, _ = validate_chapter_narrative(body_1499, min_chars=1500, min_narrative_chars=1200)
         self.assertFalse(is_valid_1499, "1499자는 1500자 최소 기준에 미달하므로 거부되어야 함")
 
         filler_len_1500 = 1500 - len(header) - len(tag)
-        body_1500 = header + ("가" * filler_len_1500) + tag
+        body_1500 = header + self._make_varied_korean_filler(filler_len_1500) + tag
         self.assertEqual(len(body_1500), 1500)
         is_valid_1500, _ = validate_chapter_narrative(body_1500, min_chars=1500, min_narrative_chars=1200)
         self.assertTrue(is_valid_1500, "1500자는 1500자 최소 기준을 만족하므로 통과해야 함")

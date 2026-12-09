@@ -11,6 +11,7 @@ import { Virtuoso } from "react-virtuoso";
 import { useRSVP } from "@/hooks/useRSVP";
 import { processMarkdownWithNotes, Note } from "@/lib/markdownProcessor";
 import { normalizeLength, normalizeAnalogy, extractVideoKey } from "@/lib/presets";
+import { apiFetch } from "@/lib/apiClient";
 
 import { ViewerPresetMatrixModal, PresetInfo } from "./components/ViewerPresetMatrixModal";
 import { ChapterItem } from "./components/ChapterItem";
@@ -63,7 +64,9 @@ export default function GuideViewer({ params }: { params: Promise<{ jobId: strin
       const next = !prev;
       try {
         localStorage.setItem("interactive_mode_enabled", String(next));
-      } catch (e) {}
+      } catch (e) {
+        console.warn("Failed to save interactive mode to localStorage", e);
+      }
       return next;
     });
   };
@@ -142,7 +145,7 @@ export default function GuideViewer({ params }: { params: Promise<{ jobId: strin
     let loadedFromApi = false;
     try {
       const query = currentJobId ? `job_id=${encodeURIComponent(currentJobId)}` : `url=${encodeURIComponent(currentUrl || '')}`;
-      const res = await fetch(`/api/guide/presets?${query}`);
+      const res = await apiFetch(`/api/guide/presets?${query}`);
       if (res.ok) {
         const data = await res.json();
         if (data.presets && typeof data.presets === "object" && Object.keys(data.presets).length > 0) {
@@ -157,7 +160,7 @@ export default function GuideViewer({ params }: { params: Promise<{ jobId: strin
 
     if (!loadedFromApi) {
       try {
-        const historyRes = await fetch("/api/guide/history");
+        const historyRes = await apiFetch("/api/guide/history");
         if (historyRes.ok) {
           const items = await historyRes.json();
           if (Array.isArray(items)) {
@@ -245,10 +248,13 @@ export default function GuideViewer({ params }: { params: Promise<{ jobId: strin
           }
           fetchSiblingPresets(jobId, data.url || "", data.title || "");
           setLoading(false);
-        } catch(e) {}
+        } catch(e) {
+          console.error("Failed to parse cached guide data. Clearing corrupted cache.", e);
+          try { localStorage.removeItem(`harness_guide_${jobId}`); } catch(removeErr) {}
+        }
       }
 
-      const res = await fetch(`/api/guide/result/${jobId}`);
+      const res = await apiFetch(`/api/guide/result/${jobId}`);
       if (res.ok) {
         const data = await res.json();
         
@@ -410,7 +416,7 @@ export default function GuideViewer({ params }: { params: Promise<{ jobId: strin
     setAnswer("");
     
     try {
-      const res = await fetch("/api/guide/ask", {
+      const res = await apiFetch("/api/guide/ask", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -450,7 +456,7 @@ export default function GuideViewer({ params }: { params: Promise<{ jobId: strin
     setQuestion("");
 
     try {
-      await fetch(`/api/guide/update/${jobId}`, {
+      await apiFetch(`/api/guide/update/${jobId}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ document, notes: updatedNotes })
@@ -487,7 +493,7 @@ export default function GuideViewer({ params }: { params: Promise<{ jobId: strin
     setSelection(s => ({ ...s, show: false }));
 
     try {
-      await fetch(`/api/guide/update/${jobId}`, {
+      await apiFetch(`/api/guide/update/${jobId}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ document: newDocument, notes })
@@ -500,7 +506,7 @@ export default function GuideViewer({ params }: { params: Promise<{ jobId: strin
   const handleDelete = async () => {
     setIsDeleting(true);
     try {
-      const res = await fetch(`/api/guide/${jobId}`, {
+      const res = await apiFetch(`/api/guide/${jobId}`, {
         method: "DELETE",
       });
       if (res.ok) {
@@ -529,7 +535,7 @@ export default function GuideViewer({ params }: { params: Promise<{ jobId: strin
       formData.append("learner_profile", learnerProfile);
       formData.append("force_refresh", "true");
       
-      const res = await fetch("/api/guide/start", {
+      const res = await apiFetch("/api/guide/start", {
         method: "POST",
         body: formData
       });

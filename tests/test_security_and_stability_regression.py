@@ -1,0 +1,602 @@
+"""
+보안 및 안정성 즉시 조치 항목(P0-01 ~ P0-06, P1-01, P1-02) 회귀 테스트 스위트.
+CLAUDE_REVIEW_RESULT.md의 동적 검증 시나리오(V1~V14)를 영구 회귀 테스트로 고정합니다.
+"""
+
+import asyncio
+import os
+import time
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+import jwt
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.data.database import engine
+from backend.main import app
+from backend.services.job_manager import (
+    create_job,
+    delete_job,
+    delete_study_guide,
+    get_job,
+    get_study_guide,
+    save_study_guide,
+)
+from backend.services.llm.clients import get_openai_client, validate_custom_base_url
+from backend.services.sync_service import sync_batch_to_remote_server
+from backend.services.tasks import async_generate_guide
+
+
+TEST_JWT_SECRET = "pytest-supabase-jwt-secret-key-0123456789"
+TEST_ADMIN_SECRET = "pytest-admin-secret-key-9876543210"
+
+
+def _make_jwt(user_id: str) -> str:
+    payload = {
+        "sub": user_id,
+        "email": f"{user_id}@example.com",
+        "role": "authenticated",
+        "exp": int(time.time()) + 3600,
+    }
+    return jwt.encode(payload, TEST_JWT_SECRET, algorithm="HS256")
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("DISABLE_AUTH", "false")
+    monkeypatch.setenv("SUPABASE_JWT_SECRET", TEST_JWT_SECRET)
+    monkeypatch.setenv("ADMIN_SECRET_KEY", TEST_ADMIN_SECRET)
+    return TestClient(app)
+
+
+def test_p0_05_isolated_sqlite_engine():
+    """P0-05: pytest 실행 시 SQLAlchemy 엔진이 반드시 격리 SQLite를 사용하는지 검증"""
+    actual_url = str(engine.url).lower()
+    assert actual_url.startswith("sqlite"), f"예상치 못한 DB 엔진: {actual_url}"
+
+
+def test_p0_01_idor_and_history_isolation(client):
+    """V2~V5 (P0-01): 비로그인/타 사용자 IDOR 차단 및 소유자 접근 허용 검증"""
+    job_a = f"job_sec_a_{uuid.uuid4().hex[:8]}"
+    job_b = f"job_sec_b_{uuid.uuid4().hex[:8]}"
+    user_a = "user-alpha"
+    user_b = "user-beta"
+    headers_a = {"Authorization": f"Bearer {_make_jwt(user_a)}"}
+    headers_b = {"Authorization": f"Bearer {_make_jwt(user_b)}"}
+
+    create_job(job_a, user_id=user_a)
+    create_job(job_b, user_id=user_b)
+    save_study_guide(
+        job_id_or_dto=job_a,
+        url="https://www.youtube.com/watch?v=aaaa1111aaa",
+        title="Guide A",
+        document={"Ch1": "Content A"},
+        user_id=user_a,
+    )
+    save_study_guide(
+        job_id_or_dto=job_b,
+        url="https://www.youtube.com/watch?v=bbbb2222bbb",
+        title="Guide B",
+        document={"Ch1": "Content B"},
+        user_id=user_b,
+    )
+
+    try:
+        # V2: 익명 /history -> 빈 목록, 사용자 A -> A만 반환
+        anon_hist = client.get("/api/guide/history")
+        assert anon_hist.status_code == 200
+        assert anon_hist.json() == []
+
+        a_hist = client.get("/api/guide/history", headers=headers_a)
+        assert a_hist.status_code == 200
+        a_ids = [item["id"] for item in a_hist.json()]
+        assert job_a in a_ids
+        assert job_b not in a_ids
+
+        # V3: /result/{job_b} -> 익명 401, 타 사용자(A) 404, 소유자(B) 200
+        assert client.get(f"/api/guide/result/{job_b}").status_code == 401
+        assert client.get(f"/api/guide/result/{job_b}", headers=headers_a).status_code == 404
+        res_b = client.get(f"/api/guide/result/{job_b}", headers=headers_b)
+        assert res_b.status_code == 200
+        assert res_b.json()["title"] == "Guide B"
+
+        # V4: PUT /update/{job_b} & DELETE /{job_b} -> 익명 401, 타 사용자(A) 404, 소유자(B) 200
+        update_payload = {"document": {"Ch1": "TAMPERED"}, "notes": []}
+        assert client.put(f"/api/guide/update/{job_b}", json=update_payload).status_code == 401
+        assert client.put(f"/api/guide/update/{job_b}", json=update_payload, headers=headers_a).status_code == 404
+        assert get_study_guide(job_b)["document"] == {"Ch1": "Content B"}
+
+        assert client.put(f"/api/guide/update/{job_b}", json={"document": {"Ch1": "Updated B"}, "notes": []}, headers=headers_b).status_code == 200
+        assert get_study_guide(job_b)["document"] == {"Ch1": "Updated B"}
+
+        assert client.delete(f"/api/guide/{job_b}").status_code == 401
+        assert client.delete(f"/api/guide/{job_b}", headers=headers_a).status_code == 404
+        assert get_study_guide(job_b) is not None
+
+        # V5: /status 및 /cancel -> 익명 401, 타 사용자(A) 404, 소유자(B) 200
+        assert client.get(f"/api/guide/status/{job_b}").status_code == 401
+        assert client.get(f"/api/guide/status/{job_b}", headers=headers_a).status_code == 404
+        assert client.get(f"/api/guide/status/{job_b}", headers=headers_b).status_code == 200
+
+        assert client.post(f"/api/guide/{job_b}/cancel").status_code == 401
+        assert client.post(f"/api/guide/{job_b}/cancel", headers=headers_a).status_code == 404
+        assert client.post(f"/api/guide/{job_b}/cancel", headers=headers_b).status_code == 200
+        assert get_job(job_b)["status"] == "cancelled"
+
+        # 소유자 삭제 200
+        assert client.delete(f"/api/guide/{job_b}", headers=headers_b).status_code == 200
+        assert get_study_guide(job_b) is None
+    finally:
+        delete_job(job_a)
+        delete_job(job_b)
+        delete_study_guide(job_a)
+        delete_study_guide(job_b)
+
+
+def test_p0_02_admin_secret_fail_closed_and_no_default_in_source(monkeypatch):
+    """V6 (P0-02): ADMIN_SECRET_KEY 미설정 시 503, 구 기본값 차단, 소스 하드코딩 0건 검증"""
+    monkeypatch.delenv("ADMIN_SECRET_KEY", raising=False)
+    c = TestClient(app)
+
+    assert c.post("/api/admin/verify", json={"secret": "any-value"}).status_code == 503
+    assert c.get("/api/admin/jobs", headers={"X-Admin-Secret": "any-value"}).status_code == 503
+
+    monkeypatch.setenv("ADMIN_SECRET_KEY", TEST_ADMIN_SECRET)
+    res_wrong = c.post("/api/admin/verify", json={"secret": "wrong-secret"})
+    assert res_wrong.status_code == 200
+    assert res_wrong.json()["valid"] is False
+
+    res_ok = c.post("/api/admin/verify", json={"secret": TEST_ADMIN_SECRET})
+    assert res_ok.status_code == 200
+    assert res_ok.json()["valid"] is True
+
+    # 소스 코드(backend/, frontend/src/) 내 구 기본 패스코드 문자열 잔존 여부 검사
+    project_root = Path(__file__).resolve().parent.parent
+    forbidden_literal = "studyguide-" + "admin-2026"
+    found_files = []
+    for scan_dir in (project_root / "backend", project_root / "frontend" / "src"):
+        for file_path in scan_dir.rglob("*"):
+            if file_path.is_file() and file_path.suffix in (".py", ".ts", ".tsx", ".js", ".jsx"):
+                content = file_path.read_text(encoding="utf-8", errors="ignore")
+                if forbidden_literal in content:
+                    found_files.append(str(file_path))
+    assert found_files == [], f"구 기본 패스코드가 남아있는 파일: {found_files}"
+
+
+def test_p0_03_protected_admin_batch_discussion_ask_and_sync_url(client, monkeypatch):
+    """V7, V8 (P0-03): 배치·헬스·토론·질문 API 무인증 401 차단 및 임의 remote_url 차단"""
+    # V7: 관리자 배치/헬스 무인증 401
+    assert client.get("/api/admin/health").status_code == 401
+    assert client.get("/api/admin/batch/list/all").status_code == 401
+    assert client.post("/api/admin/batch/start", json={"url": "https://youtube.com/playlist?list=PL1"}).status_code == 401
+    assert client.get("/api/admin/batch/batch_unknown").status_code == 401
+    assert client.post("/api/admin/batch/batch_unknown/cancel").status_code == 401
+    assert client.post("/api/admin/batch/batch_unknown/sync", json={"remote_url": "http://attacker.invalid"}).status_code == 401
+
+    # V8: 토론 및 질문 API 무인증 401
+    assert client.post(
+        "/api/discussion/chat",
+        json={"section_content": "test", "history": [], "message": "hi"},
+    ).status_code == 401
+    assert client.post(
+        "/api/guide/ask",
+        json={"selected_text": "a", "context": "b", "question": "c", "provider": "gemini"},
+    ).status_code == 401
+
+    # sync_service가 서버 PROD_BACKEND_URL과 다른 remote_url을 차단하는지 검증
+    monkeypatch.setenv("PROD_BACKEND_URL", "https://prod.example.com")
+    monkeypatch.setenv("ADMIN_SYNC_SECRET", "super-secret-sync")
+    sync_res = asyncio.run(
+        sync_batch_to_remote_server(
+            batch_id="batch_nonexistent",
+            remote_url="https://attacker.invalid",
+            sync_key=None,
+        )
+    )
+    assert sync_res["status"] == "failed"
+
+
+def test_p0_04_byok_custom_base_url_blocks_server_key_leak_and_ssrf(client):
+    """V11 (P0-04): custom_base_url 단독 사용 차단 및 비HTTPS/사설 IP SSRF 차단"""
+    # 1. clients.py 레벨: custom_api_key 없이 custom_base_url 단독 전달 시 즉시 ValueError
+    with pytest.raises(ValueError):
+        get_openai_client("groq", custom_api_key=None, custom_base_url="http://attacker.invalid/v1")
+
+    with pytest.raises(ValueError):
+        get_openai_client("groq", custom_api_key="", custom_base_url="https://attacker.invalid/v1")
+
+    # 2. SSRF URL 검증
+    for bad_url in (
+        "http://api.openai.com/v1",
+        "https://127.0.0.1/v1",
+        "https://localhost:8000/v1",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.1/v1",
+    ):
+        with pytest.raises(ValueError):
+            validate_custom_base_url(bad_url)
+
+    # 정상 외부 HTTPS URL은 허용
+    assert validate_custom_base_url("https://api.openai.com/v1") == "https://api.openai.com/v1"
+
+    # 3. API 레벨(/api/guide/start): custom_base_url 단독 또는 http/사설 IP 전달 시 400
+    headers_user = {"Authorization": f"Bearer {_make_jwt('user-ssrf')}"}
+    res_leak = client.post(
+        "/api/guide/start",
+        data={
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "provider": "groq",
+            "custom_api_key": "",
+            "custom_base_url": "https://attacker.invalid/v1",
+        },
+        headers=headers_user,
+    )
+    assert res_leak.status_code == 400
+
+    res_ssrf = client.post(
+        "/api/guide/start",
+        data={
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "provider": "groq",
+            "custom_api_key": "sk-user-key-123",
+            "custom_base_url": "https://127.0.0.1/v1",
+        },
+        headers=headers_user,
+    )
+    assert res_ssrf.status_code == 400
+
+
+def test_p0_06_docker_compose_redis_not_exposed():
+    """P0-06: docker-compose.yml에서 Redis 6379 외부 포트 제거 및 requirepass 적용 확인"""
+    project_root = Path(__file__).resolve().parent.parent
+    compose_text = (project_root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert '"6379:6379"' not in compose_text
+    assert "--requirepass" in compose_text
+
+
+def test_p1_01_tasks_exception_marks_job_failed():
+    """V10 (P1-01): tasks.py 예외 발생 시 traceback NameError 없이 fail_job이 호출되어 failed 상태로 전환"""
+    job_id = f"job_fail_check_{uuid.uuid4().hex[:8]}"
+    create_job(job_id, user_id="user-fail-test")
+    try:
+        with patch("backend.services.source.extract_text_from_web", side_effect=RuntimeError("Injected pipeline boom")):
+            asyncio.run(
+                async_generate_guide(
+                    job_id,
+                    {
+                        "url": "https://example.com/article",
+                        "provider": "Google Gemini",
+                        "length_preset": "표준 요약",
+                        "analogy_preset": "기본",
+                    },
+                )
+            )
+        job = get_job(job_id)
+        assert job is not None
+        assert job["status"] == "failed"
+        assert "Injected pipeline boom" in (job.get("error") or "")
+    finally:
+        delete_job(job_id)
+
+
+def test_p1_02_presets_endpoint_no_name_error(client):
+    """V1 (P1-02): /api/guide/presets?job_id=... 호출 시 NameError 없이 정상 프리셋 반환"""
+    job_id = f"job_preset_{uuid.uuid4().hex[:8]}"
+    user_id = "user-preset-owner"
+    headers = {"Authorization": f"Bearer {_make_jwt(user_id)}"}
+    save_study_guide(
+        job_id_or_dto=job_id,
+        url="https://www.youtube.com/watch?v=preset12345",
+        title="Preset Test Video",
+        document={"Ch1": "Body"},
+        length_preset="표준 요약",
+        analogy_preset="풍부한 비유",
+        user_id=user_id,
+    )
+    try:
+        res = client.get(f"/api/guide/presets?job_id={job_id}", headers=headers)
+        assert res.status_code == 200
+        body = res.json()
+        assert "error" not in body
+        assert body["total_presets"] >= 1
+    finally:
+        delete_study_guide(job_id)
+
+
+def test_p1_03_retry_job_preserves_presets_and_blocks_missing_url(client):
+    """V9 (P1-03): URL 없는 Job 재시도 시 400 + failed 유지, URL 있는 Job은 원 프리셋으로 200 재시도"""
+    from backend.services.job_manager import fail_job
+
+    admin_headers = {"X-Admin-Secret": TEST_ADMIN_SECRET}
+    job_no_url = f"job_nourl_{uuid.uuid4().hex[:8]}"
+    job_with_url = f"job_retry_ok_{uuid.uuid4().hex[:8]}"
+
+    create_job(job_no_url, user_id="u1")
+    fail_job(job_no_url, "boom")
+
+    create_job(
+        job_with_url,
+        user_id="u1",
+        url="https://www.youtube.com/watch?v=retry123456",
+        request_payload={
+            "provider": "groq",
+            "length_preset": "핵심 요약",
+            "analogy_preset": "실무 중심",
+        },
+    )
+    fail_job(job_with_url, "temporary timeout")
+
+    try:
+        # 1. URL 없는 Job -> 400 반환, 상태는 pending으로 오염되지 않고 failed 유지
+        res_400 = client.post(f"/api/admin/jobs/{job_no_url}/retry", headers=admin_headers)
+        assert res_400.status_code == 400
+        assert get_job(job_no_url)["status"] == "failed"
+
+        # 2. URL + request_payload 있는 Job -> 200, 원래 프리셋 복원
+        with patch("backend.routers.guide.dispatch_guide_job", return_value="local_thread") as mock_dispatch:
+            res_200 = client.post(f"/api/admin/jobs/{job_with_url}/retry", headers=admin_headers)
+            assert res_200.status_code == 200
+            body = res_200.json()
+            assert body["request_data"]["length_preset"] == "핵심 요약"
+            assert body["request_data"]["analogy_preset"] == "실무 중심"
+            assert body["request_data"]["provider"] == "groq"
+            mock_dispatch.assert_called_once()
+    finally:
+        delete_job(job_no_url)
+        delete_job(job_with_url)
+
+
+def test_p1_04_reap_stale_jobs_marks_orphans_failed():
+    """P1-04: heartbeat가 오래된 고아 진행 Job만 failed로 정리되고 최신 Job은 유지되는지 검증"""
+    from datetime import datetime, timedelta, timezone
+    from backend.data.database import SessionLocal
+    from backend.data.models import Job
+    from backend.services.job_manager import reap_stale_jobs, update_job_status
+
+    stale_id = f"job_stale_{uuid.uuid4().hex[:8]}"
+    fresh_id = f"job_fresh_{uuid.uuid4().hex[:8]}"
+    create_job(stale_id, user_id="u1", url="https://example.com/stale")
+    create_job(fresh_id, user_id="u1", url="https://example.com/fresh")
+    update_job_status(stale_id, "processing", "running")
+    update_job_status(fresh_id, "processing", "running")
+
+    # stale_id의 updated_at만 30분 전으로 조작
+    with SessionLocal() as db:
+        j = db.query(Job).filter(Job.id == stale_id).first()
+        j.updated_at = datetime.now(timezone.utc) - timedelta(minutes=30)
+        db.commit()
+
+    try:
+        reaped = reap_stale_jobs(stale_minutes=15)
+        assert reaped >= 1
+        assert get_job(stale_id)["status"] == "failed"
+        assert get_job(fresh_id)["status"] == "processing"
+    finally:
+        delete_job(stale_id)
+        delete_job(fresh_id)
+
+
+def test_p1_05_discussion_blocking_does_not_freeze_health(client, monkeypatch):
+    """P1-05: 토론 API에서 동기 sleep이 발생해도 /health 이벤트 루프가 블로킹되지 않는지 검증"""
+    import concurrent.futures
+
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini-key")
+    headers = {"Authorization": f"Bearer {_make_jwt('user-loop-test')}"}
+
+    class _FakeResp:
+        text = "ok"
+
+    def _slow_gemini(*args, **kwargs):
+        time.sleep(0.4)
+        return _FakeResp()
+
+    with patch("backend.services.llm.safe_gemini_generate_content", side_effect=_slow_gemini):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_chat = pool.submit(
+                client.post,
+                "/api/discussion/chat",
+                json={"section_content": "ctx", "history": [], "message": "hello"},
+                headers=headers,
+            )
+            time.sleep(0.05)
+            t0 = time.monotonic()
+            res_health = client.get("/health")
+            health_ms = (time.monotonic() - t0) * 1000.0
+            res_chat = f_chat.result(timeout=5)
+
+    assert res_health.status_code == 200
+    assert health_ms < 250.0, f"/health 응답 지연: {health_ms:.1f}ms"
+    assert res_chat.status_code == 200
+
+
+def test_p1_07_sanitizer_preserves_content_sentences_v12b_v12c():
+    """V12b/V12c (P1-07): 정제기가 정상 내용 문장과 주어를 삭제하지 않는지 회귀 검증"""
+    from backend.services.llm.validators import sanitize_chapter_narrative
+
+    v12b_input = (
+        "## 개요\n\n"
+        "이번 챕터에서는 트랜잭션 격리 수준이 왜 중요한지, 그리고 MVCC가 어떻게 동작하는지를 실제 사례와 함께 정리합니다. "
+        "격리 수준은 네 단계로 나뉩니다.\n\n"
+        "이 영상은 2019년 발표 자료를 기반으로 합니다."
+    )
+    out_b = sanitize_chapter_narrative(v12b_input, "개요")
+    assert "MVCC가 어떻게 동작하는지" in out_b
+    assert "격리 수준은 네 단계로 나뉩니다." in out_b
+    assert "이 영상은 2019년 발표 자료를 기반으로 합니다." in out_b
+
+    v12c_input = (
+        "## 서론\n\n"
+        "반갑습니다. 데이터베이스는 현대 서비스의 핵심 인프라입니다. 인덱스 설계가 성능을 좌우합니다."
+    )
+    out_c = sanitize_chapter_narrative(v12c_input, "서론")
+    assert "반갑습니다" not in out_c
+    assert "데이터베이스는 현대 서비스의 핵심 인프라입니다." in out_c
+    assert "인덱스 설계가 성능을 좌우합니다." in out_c
+
+
+def test_p1_08_chapter_metadata_persistence_and_fallback_cache_skip():
+    """P1-08: chapter_metadata(status: fallback) 저장/조회 및 휴리스틱 목차 캐시 금지 검증"""
+    job_id = f"job_meta_{uuid.uuid4().hex[:8]}"
+    save_study_guide(
+        job_id_or_dto=job_id,
+        url="https://www.youtube.com/watch?v=meta1234567",
+        title="Meta Test",
+        document={"Ch1": "body"},
+        user_id="user-meta",
+        chapter_metadata={"Ch1": {"status": "fallback", "reason": "test"}},
+    )
+    try:
+        loaded = get_study_guide(job_id)
+        assert loaded is not None
+        assert loaded["chapter_metadata"]["Ch1"]["status"] == "fallback"
+    finally:
+        delete_study_guide(job_id)
+
+
+def test_p1_11_quota_atomic_concurrency_and_app_env_default(monkeypatch):
+    """P1-11: 동시 10요청 시 정확히 3건만 허용, APP_ENV 미설정 시 production fail-safe 검증"""
+    import concurrent.futures
+    from backend.config import AppSettings
+    from backend.data.database import SessionLocal
+    from backend.data.models import UserUsage
+    from backend.services.job_manager import check_and_increment_quota
+
+    user_id = f"concurrent_user_{uuid.uuid4().hex[:8]}"
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+            futures = [pool.submit(check_and_increment_quota, user_id, 3) for _ in range(10)]
+            results = [f.result() for f in futures]
+
+        allowed_count = sum(1 for allowed, _, _ in results if allowed)
+        assert allowed_count == 3, f"동시 10요청 중 허용 건수={allowed_count} (기대값 3)"
+    finally:
+        with SessionLocal() as db:
+            db.query(UserUsage).filter(UserUsage.user_id == user_id).delete()
+            db.commit()
+
+    # APP_ENV 미설정 시 기본값은 production
+    monkeypatch.delenv("APP_ENV", raising=False)
+    fresh_settings = AppSettings(_env_file=None)
+    assert fresh_settings.app_env == "production"
+
+
+def test_p1_06_repetition_spam_rejected_and_grounding_score():
+    """V12a (P1-06): 반복 텍스트 스팸 거부 및 원문 근거 중첩률 계산 검증"""
+    from backend.services.llm.validators import measure_source_grounding, validate_chapter_narrative
+
+    v12a_spam = "## 제목\n\n" + ("가나다라마바사아자차카타파하 " * 120)
+    ok_spam, reason = validate_chapter_narrative(v12a_spam, min_chars=500, min_narrative_chars=300)
+    assert ok_spam is False
+    assert "반복" in reason
+
+    char_spam = "## 제목\n\n" + ("가" * 1600)
+    ok_char, _ = validate_chapter_narrative(char_spam, min_chars=500, min_narrative_chars=300)
+    assert ok_char is False
+
+    score_high = measure_source_grounding(
+        "트랜스포머 어텐션 메커니즘은 쿼리 키 밸류 벡터의 내적으로 가중치를 계산합니다.",
+        "트랜스포머 모델의 어텐션은 쿼리, 키, 밸류 벡터의 내적 연산으로 가중치를 산출한다.",
+    )
+    score_low = measure_source_grounding(
+        "오늘 점심 메뉴는 김치찌개와 계란말이가 맛있었습니다.",
+        "트랜스포머 모델의 어텐션은 쿼리, 키, 밸류 벡터의 내적 연산으로 가중치를 산출한다.",
+    )
+    assert score_high > score_low
+
+
+def test_p2_04_timestamp_transcript_slicing():
+    """P2-04: 공식 챕터 [start_sec, end_sec) 구간 자막 정확 추출 검증"""
+    from backend.services.llm.chapter import slice_transcript_by_timestamps
+
+    transcript = (
+        "[00:00] 도입부 설명입니다.\n"
+        "[00:45] 기본 배경 소개입니다.\n"
+        "[02:00] 핵심 알고리즘 파트 시작입니다.\n"
+        "[03:30] 어텐션 수식 해설입니다.\n"
+        "[05:00] 결론 및 정리입니다.\n"
+    )
+    ch2 = slice_transcript_by_timestamps(transcript, start_sec=120, end_sec=300)
+    assert ch2 is not None
+    assert "핵심 알고리즘 파트 시작입니다." in ch2
+    assert "어텐션 수식 해설입니다." in ch2
+    assert "도입부 설명입니다." not in ch2
+    assert "결론 및 정리입니다." not in ch2
+
+
+def test_p1_13_feynman_evaluate_api(client, monkeypatch):
+    """P1-13: 파인만 평가 API 인증, 저엔트로피 차단 및 구조화 JSON 판정 반환 검증"""
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini-key")
+    payload = {
+        "concept_summary": "어텐션은 입력 토큰 간의 관련도를 가중치로 계산해 문맥을 반영하는 메커니즘입니다.",
+        "user_explanation": "어텐션은 각 단어가 다른 단어들과 얼마나 관련 있는지 점수를 매겨 중요한 정보에 집중하는 방식입니다.",
+        "target_persona": "초보자",
+        "attempt": 1,
+    }
+
+    # 무인증 401
+    assert client.post("/api/discussion/feynman/evaluate", json=payload).status_code == 401
+
+    headers = {"Authorization": f"Bearer {_make_jwt('user-feynman')}"}
+    # 저엔트로피 입력 400
+    assert client.post(
+        "/api/discussion/feynman/evaluate",
+        json={**payload, "user_explanation": "aaaaa"},
+        headers=headers,
+    ).status_code == 400
+
+    # 구조화 응답 모킹 검증
+    class _FakeFeynmanResp:
+        text = (
+            '{"correct_points":["단어 간 관련도 점수화"],'
+            '"missing_key_ideas":["가중치 합산 과정"],'
+            '"misconceptions":[],'
+            '"next_question":"그 점수를 어떻게 최종 출력에 반영할까요?",'
+            '"mastery":"partial",'
+            '"feedback_summary":"핵심 직관을 잘 짚으셨어요. 가중치가 어떻게 합산되는지도 덧붙여 보세요."}'
+        )
+
+    with patch("backend.services.llm.safe_gemini_generate_content", return_value=_FakeFeynmanResp()):
+        res = client.post("/api/discussion/feynman/evaluate", json=payload, headers=headers)
+        assert res.status_code == 200
+        body = res.json()
+        assert body["mastery"] == "partial"
+        assert "단어 간 관련도 점수화" in body["correct_points"]
+        assert len(body["missing_key_ideas"]) == 1
+
+
+def test_p2_01_p2_02_p2_05_upload_filter_status_sanitization_and_dead_file(client):
+    """P2-01, P2-02, P2-05: 비허용 확장자 차단, /status 트레이스백 비노출, 죽은 llm.py 제거 검증"""
+    from backend.services.job_manager import fail_job
+
+    headers = {"Authorization": f"Bearer {_make_jwt('user-p2-check')}"}
+
+    # P2-01: 비허용 확장자(.exe) 업로드 400 차단
+    res_bad_ext = client.post(
+        "/api/guide/start",
+        data={"url": "", "provider": "Google Gemini"},
+        files={"files": ("evil.exe", b"MZ...", "application/octet-stream")},
+        headers=headers,
+    )
+    assert res_bad_ext.status_code == 400
+
+    # P2-02: /status가 내부 멀티라인 스택트레이스 대신 첫 줄 요약만 반환
+    jid = f"job_trace_{uuid.uuid4().hex[:8]}"
+    create_job(jid, user_id="user-p2-check", url="https://example.com")
+    fail_job(jid, "Top level error\nTraceback (most recent call last):\n  File '/secret/path.py', line 99")
+    try:
+        res_st = client.get(f"/api/guide/status/{jid}", headers=headers)
+        assert res_st.status_code == 200
+        err_out = res_st.json()["error"]
+        assert err_out == "Top level error"
+        assert "Traceback" not in err_out
+    finally:
+        delete_job(jid)
+
+    # P2-05: 죽은 파일 backend/services/llm.py 미존재 확인
+    project_root = Path(__file__).resolve().parent.parent
+    assert not (project_root / "backend" / "services" / "llm.py").exists()
+
+

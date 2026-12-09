@@ -30,6 +30,8 @@ class TestBatchPreGeneration(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
         os.environ["ADMIN_SYNC_SECRET"] = "test_secret_sync_key_1234"
+        os.environ["ADMIN_SECRET_KEY"] = "test_admin_secret_batch_1234"
+        self.admin_headers = {"X-Admin-Secret": "test_admin_secret_batch_1234"}
 
     def test_shorts_detection(self):
         """쇼츠 판별 로직 검증"""
@@ -147,7 +149,7 @@ class TestBatchPreGeneration(unittest.TestCase):
             {"id": "demo001", "title": "Demo 1", "duration": "5:00", "url": "https://youtube.com/watch?v=demo001"}
         ])
         
-        # Start batch
+        # Start batch (관리자 인증 헤더 필수)
         start_res = self.client.post(
             "/api/admin/batch/start",
             json={
@@ -156,7 +158,8 @@ class TestBatchPreGeneration(unittest.TestCase):
                 "max_limit": 5,
                 "exclude_shorts": True,
                 "force_refresh": False
-            }
+            },
+            headers=self.admin_headers
         )
         self.assertEqual(start_res.status_code, 200)
         start_data = start_res.json()
@@ -164,20 +167,20 @@ class TestBatchPreGeneration(unittest.TestCase):
         batch_id = start_data["batch_id"]
 
         # Get batch detail
-        detail_res = self.client.get(f"/api/admin/batch/{batch_id}")
+        detail_res = self.client.get(f"/api/admin/batch/{batch_id}", headers=self.admin_headers)
         self.assertEqual(detail_res.status_code, 200)
         detail_data = detail_res.json()
         self.assertEqual(detail_data["batch"]["id"], batch_id)
 
         # List batches
-        list_res = self.client.get("/api/admin/batch/list/all")
+        list_res = self.client.get("/api/admin/batch/list/all", headers=self.admin_headers)
         self.assertEqual(list_res.status_code, 200)
         list_data = list_res.json()
         batch_ids = [b["id"] for b in list_data["batches"]]
         self.assertIn(batch_id, batch_ids)
 
         # Cancel batch
-        cancel_res = self.client.post(f"/api/admin/batch/{batch_id}/cancel")
+        cancel_res = self.client.post(f"/api/admin/batch/{batch_id}/cancel", headers=self.admin_headers)
         self.assertEqual(cancel_res.status_code, 200)
         cancel_data = cancel_res.json()
         self.assertEqual(cancel_data["status"], "success")
@@ -191,7 +194,7 @@ class TestBatchPreGeneration(unittest.TestCase):
 
     @patch("backend.services.batch_generator.run_batch_pregeneration_pipeline")
     def test_batch_start_with_remote_config(self, mock_run_pipeline):
-        """운영 서버 URL 및 시크릿 키가 포함된 배치 시작 테스트"""
+        """보안(P0-03): 요청 본문의 임의 remote_url/sync_key는 무시되고 None으로 저장되는지 검증"""
         start_res = self.client.post(
             "/api/admin/batch/start",
             json={
@@ -202,15 +205,16 @@ class TestBatchPreGeneration(unittest.TestCase):
                 "force_refresh": False,
                 "remote_url": "http://13.209.73.143:8000",
                 "sync_key": "test_secret_key"
-            }
+            },
+            headers=self.admin_headers
         )
         self.assertEqual(start_res.status_code, 200)
         batch_id = start_res.json()["batch_id"]
         
         detail = get_batch_job(batch_id)
         self.assertIsNotNone(detail)
-        self.assertEqual(detail["remote_url"], "http://13.209.73.143:8000")
-        self.assertEqual(detail["sync_key"], "test_secret_key")
+        self.assertIsNone(detail["remote_url"])
+        self.assertIsNone(detail["sync_key"])
 
 if __name__ == "__main__":
     unittest.main()

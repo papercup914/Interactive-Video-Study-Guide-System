@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { useTask } from "@/app/contexts/TaskContext";
 import { createClient } from "@/utils/supabase/client";
+import { apiFetch } from "@/lib/apiClient";
 
 export type HistoryItem = {
   id: string;
@@ -412,7 +413,7 @@ export default function Home() {
   
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(true);
-  const [quotaInfo, setQuotaInfo] = useState<{ used: number; max: number; remaining: number } | null>(null);
+  const [quotaInfo, setQuotaInfo] = useState<{ used: number; max: number; remaining: number; is_unlimited?: boolean } | null>(null);
 
   // Global Job state
   const { isGenerating, startTask, status } = useTask();
@@ -425,20 +426,36 @@ export default function Home() {
 
   const fetchQuota = async () => {
     try {
-      const supabase = createClient();
-      const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData.session?.access_token;
+      let token: string | undefined = undefined;
+      try {
+        const supabase = createClient();
+        const sessionPromise = supabase.auth.getSession();
+        const timeoutPromise = new Promise<{ data: { session: null } }>((resolve) =>
+          setTimeout(() => resolve({ data: { session: null } }), 2000)
+        );
+        const { data: sessionData } = await Promise.race([sessionPromise, timeoutPromise]);
+        token = sessionData?.session?.access_token;
+      } catch (authErr) {
+        console.warn("Auth session check skipped or timed out:", authErr);
+      }
       
       const headers: Record<string, string> = {};
       if (token) headers["Authorization"] = `Bearer ${token}`;
       
-      const res = await fetch("/api/guide/quota", { headers });
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 6000);
+      const res = await apiFetch("/api/guide/quota", { 
+        headers, 
+        signal: controller.signal 
+      });
+      clearTimeout(timeoutId);
+
       if (res.ok) {
         const data = await res.json();
         setQuotaInfo(data);
       }
     } catch (err) {
-      console.error("Failed to fetch quota", err);
+      console.warn("Failed to fetch quota (fallback to null)", err);
     }
   };
 
@@ -451,20 +468,39 @@ export default function Home() {
 
   const fetchHistory = async () => {
     try {
-      const supabase = createClient();
-      const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData.session?.access_token;
+      let token: string | undefined = undefined;
+      try {
+        const supabase = createClient();
+        const sessionPromise = supabase.auth.getSession();
+        const timeoutPromise = new Promise<{ data: { session: null } }>((resolve) =>
+          setTimeout(() => resolve({ data: { session: null } }), 2000)
+        );
+        const { data: sessionData } = await Promise.race([sessionPromise, timeoutPromise]);
+        token = sessionData?.session?.access_token;
+      } catch (authErr) {
+        console.warn("Auth session check skipped or timed out:", authErr);
+      }
       
       const headers: Record<string, string> = {};
       if (token) headers["Authorization"] = `Bearer ${token}`;
 
-      const res = await fetch("/api/guide/history", { headers });
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 6000);
+      const res = await apiFetch("/api/guide/history", { 
+        headers, 
+        signal: controller.signal 
+      });
+      clearTimeout(timeoutId);
+
       if (res.ok) {
         const data = await res.json();
         setHistory(Array.isArray(data) ? data : []);
+      } else {
+        setHistory([]);
       }
     } catch (e) {
-      console.error("Failed to fetch history", e);
+      console.warn("Failed to fetch history (fallback to empty list)", e);
+      setHistory([]);
     } finally {
       setLoadingHistory(false);
     }
@@ -472,7 +508,7 @@ export default function Home() {
 
   // 비디오 단위로 그룹핑된 리스트
   const groupedGuides = useMemo(() => {
-    return groupHistoryItems(history);
+    return groupHistoryItems(history || []);
   }, [history]);
 
   const handleStart = async (e: React.FormEvent) => {
@@ -484,7 +520,7 @@ export default function Home() {
     
     if (url && files.length === 0) {
       try {
-        const checkRes = await fetch(`/api/guide/check?url=${encodeURIComponent(url)}`);
+        const checkRes = await apiFetch(`/api/guide/check?url=${encodeURIComponent(url)}`);
         if (checkRes.ok) {
           const checkData = await checkRes.json();
           if (checkData.exists) {
@@ -528,7 +564,7 @@ export default function Home() {
       const headers: Record<string, string> = {};
       if (token) headers["Authorization"] = `Bearer ${token}`;
       
-      const res = await fetch("/api/guide/start", {
+      const res = await apiFetch("/api/guide/start", {
         method: "POST",
         headers,
         body: formData
@@ -586,7 +622,7 @@ export default function Home() {
     try {
       const deleteIds = deleteTargetGroup.items.map(item => item.id);
       await Promise.all(
-        deleteIds.map(id => fetch(`/api/guide/${id}`, { method: "DELETE" }))
+        deleteIds.map(id => apiFetch(`/api/guide/${id}`, { method: "DELETE" }))
       );
       
       setHistory(prev => prev.filter(item => !deleteIds.includes(item.id)));
@@ -631,13 +667,19 @@ export default function Home() {
           {quotaInfo && (
             <div className="mb-6 flex items-center justify-center">
               <div className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold border transition-all ${
-                quotaInfo.remaining > 0 
+                quotaInfo.is_unlimited || quotaInfo.remaining > 100
+                  ? "bg-emerald-500/10 text-emerald-500 border-emerald-500/30 shadow-sm"
+                  : quotaInfo.remaining > 0 
                   ? "bg-primary/10 text-primary border-primary/20 shadow-sm" 
                   : "bg-amber-500/10 text-amber-500 border-amber-500/30 shadow-sm"
               }`}>
-                <Sparkles size={13} className={quotaInfo.remaining > 0 ? "text-primary animate-pulse" : "text-amber-500"} />
-                <span>오늘 무료 생성 한도: <strong className="font-bold">{quotaInfo.remaining}/{quotaInfo.max}회</strong> 남음</span>
-                {quotaInfo.remaining === 0 && (
+                <Sparkles size={13} className={quotaInfo.is_unlimited || quotaInfo.remaining > 100 ? "text-emerald-500 animate-pulse" : quotaInfo.remaining > 0 ? "text-primary animate-pulse" : "text-amber-500"} />
+                {quotaInfo.is_unlimited || quotaInfo.remaining > 100 ? (
+                  <span>🛠️ 로컬 개발 환경: <strong className="font-bold">생성 한도 무제한</strong></span>
+                ) : (
+                  <span>오늘 무료 생성 한도: <strong className="font-bold">{quotaInfo.remaining}/{quotaInfo.max}회</strong> 남음</span>
+                )}
+                {!quotaInfo.is_unlimited && quotaInfo.remaining <= 100 && quotaInfo.remaining === 0 && (
                   <button
                     type="button"
                     onClick={() => setShowByokModal(true)}
@@ -897,7 +939,7 @@ export default function Home() {
             <div className="space-y-4">
               <div className="bg-surface-variant/50 p-3 rounded-xl border border-border-subtle text-xs text-muted-foreground leading-relaxed">
                 <span className="font-semibold text-text-primary">🔒 보안 안내: </span>
-                입력하신 키는 <b>서버 데이터베이스에 전혀 저장되지 않으며</b>, 오직 본인 브라우저(localStorage)에만 안전하게 보관됩니다.
+                입력하신 키는 <b>영구 데이터베이스에는 저장되지 않으며</b>, 브라우저(localStorage)에 보관되고 가이드 생성 시 백엔드 워커 처리를 위해 일시적으로 전달됩니다.
               </div>
 
               <div>

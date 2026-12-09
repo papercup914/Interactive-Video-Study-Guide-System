@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef } from "react";
+import { apiFetch } from "@/lib/apiClient";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
@@ -64,8 +65,8 @@ export default function MDXDiscussion({ topic, sectionName, sectionContent, jobI
     setIsLoading(true);
 
     try {
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
-      const response = await fetch(`${apiUrl}/api/discussion/chat`, {
+      // P1-13: 상대 경로(/api/discussion/chat) 및 공통 apiFetch 사용 (HTTPS 혼합 콘텐츠 차단 해소 + 인증 헤더 첨부)
+      const response = await apiFetch("/api/discussion/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

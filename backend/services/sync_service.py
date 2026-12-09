@@ -20,8 +20,15 @@ async def sync_batch_to_remote_server(
     """
     배치에서 생성된 모든 StudyGuide 프리셋 데이터를 운영 서버(AWS)로 전송(동기화)합니다.
     """
-    target_url = (remote_url or os.getenv("PROD_BACKEND_URL") or "").strip().rstrip("/")
-    target_key = (sync_key or os.getenv("ADMIN_SYNC_SECRET") or "").strip()
+    # 보안(P0-03): 임의 remote_url로 ADMIN_SYNC_SECRET이 유출되지 않도록 서버 설정(PROD_BACKEND_URL)만 허용
+    configured_url = (os.getenv("PROD_BACKEND_URL") or "").strip().rstrip("/")
+    if remote_url and configured_url and remote_url.strip().rstrip("/") != configured_url:
+        err = "허용되지 않은 원격 동기화 URL입니다. 서버 PROD_BACKEND_URL만 사용할 수 있습니다."
+        print(f"[Sync Security] Blocked unauthorized remote_url")
+        update_batch_job_sync(batch_id, sync_status="failed", sync_error=err)
+        return {"status": "failed", "error": err}
+    target_url = configured_url
+    target_key = (os.getenv("ADMIN_SYNC_SECRET") or "").strip()
     
     if not target_url:
         print(f"[Sync] PROD_BACKEND_URL is not set. Skipping remote synchronization.")

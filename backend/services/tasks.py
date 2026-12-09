@@ -1,6 +1,7 @@
 import asyncio
 import os
 import time
+import traceback
 import uuid
 import re
 from backend.celery_app import celery_app
@@ -80,6 +81,28 @@ def clean_youtube_scraped_text(text: str) -> str:
     cleaned = "\n".join(clean_lines).strip()
     return cleaned if len(cleaned) > 100 else text
 
+def make_progress_payload(
+    step_index: int,
+    total_steps: int = 4,
+    step_title: str = "",
+    percent: int = 0,
+    text: str = "",
+    current_chapter: str = None,
+    chapters_completed: int = 0,
+    total_chapters: int = 0
+) -> dict:
+    """프론트엔드 실시간 스텝 인디케이터 및 프로그레스 바를 위한 정형화된 진행 상태 페이로드를 생성합니다."""
+    return {
+        "step_index": step_index,
+        "total_steps": total_steps,
+        "step_title": step_title,
+        "percent": max(0, min(100, percent)),
+        "text": text,
+        "current_chapter": current_chapter,
+        "chapters_completed": chapters_completed,
+        "total_chapters": total_chapters
+    }
+
 # We need to run the async generation function inside a synchronous Celery wrapper
 async def async_generate_guide(job_id: str, request_data: dict, file_paths: list = None):
     # This is a port of the old `_generate_guide_task` from guide.py
@@ -121,7 +144,8 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                 if current_title.startswith(f"{job_id}_"):
                     current_title = current_title[len(f"{job_id}_"):]
                 
-                update_job_status(job_id, "transcribing", f"[{i+1}/{len(file_paths)}] {current_title} 텍스트 추출 중...")
+                pct = 10 + int(((i + 1) / len(file_paths)) * 12)
+                update_job_status(job_id, "transcribing", make_progress_payload(1, 4, "문서 및 텍스트 추출", pct, f"[{i+1}/{len(file_paths)}] {current_title} 텍스트 추출 중..."))
                 
                 if pdf_parsing_method == "option_c":
                     provider = "Google Gemini"
@@ -148,7 +172,7 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
             url_hash = get_url_hash(canonical_url)
 
             # 1. 메타데이터(제목, 재생 시간, 공식 챕터)를 최우선으로 먼저 추출
-            update_job_status(job_id, "transcribing", "유튜브 메타데이터 및 챕터 정보 확인 중...")
+            update_job_status(job_id, "transcribing", make_progress_payload(1, 4, "자막 및 음성 추출", 8, "유튜브 메타데이터 및 챕터 정보 확인 중..."))
             metadata = await loop.run_in_executor(None, get_video_metadata, canonical_url)
             if metadata and metadata.get("title") and metadata["title"] != "제목 알 수 없음":
                 raw_title = metadata["title"]
@@ -172,20 +196,20 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                 raw_title = "유튜브 학습 가이드"
 
             # 2. 자막(Transcript) 추출 (Innertube 모바일 API -> 쿠키 세션 -> 기본 세션 -> yt-dlp)
-            update_job_status(job_id, "transcribing", "유튜브 자막 추출 중...")
+            update_job_status(job_id, "transcribing", make_progress_payload(1, 4, "자막 및 음성 추출", 15, "유튜브 자막 추출 중..."))
             transcript = await loop.run_in_executor(None, get_youtube_transcript, canonical_url)
             
             # 3. 자막이 없는 경우 오디오 다운로드 후 AI 음성 인식(Whisper/Gemini) 실행
             if not transcript or len(transcript.strip()) < 50:
-                update_job_status(job_id, "downloading_audio", "자막 없음. 오디오 다운로드 시도 중...")
+                update_job_status(job_id, "downloading_audio", make_progress_payload(1, 4, "자막 및 음성 추출", 18, "자막 없음. 오디오 다운로드 시도 중..."))
                 try:
                     audio_path = await loop.run_in_executor(None, download_audio, canonical_url)
-                    update_job_status(job_id, "transcribing", "오디오 텍스트 변환(Whisper/Gemini) 중...")
+                    update_job_status(job_id, "transcribing", make_progress_payload(1, 4, "자막 및 음성 추출", 22, "오디오 텍스트 변환(Whisper/Gemini) 중..."))
                     transcript = await loop.run_in_executor(None, process_audio, audio_path, provider)
                     url_hash = os.path.splitext(os.path.basename(audio_path))[0]
                 except Exception as audio_err:
                     print(f"[Tasks] YouTube audio download failed/blocked: {audio_err}. Falling back to Jina Reader...")
-                    update_job_status(job_id, "transcribing", "클라우드 환경 우회: 웹 분석 엔진(Jina Reader)으로 영상 정보 추출 중...")
+                    update_job_status(job_id, "transcribing", make_progress_payload(1, 4, "자막 및 음성 추출", 20, "클라우드 환경 우회: 웹 분석 엔진(Jina Reader)으로 영상 정보 추출 중..."))
                     try:
                         jina_text, jina_title = await loop.run_in_executor(None, extract_text_from_web, canonical_url)
                         # 유튜브 페이지를 Jina로 긁었을 때 약관/푸터 찌꺼기 텍스트인지 철저히 검증
@@ -212,7 +236,7 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                         print(f"[Tasks] All YouTube extraction methods failed: {jina_err}")
                         raise ValueError(f"유튜브 영상의 자막 및 오디오를 가져올 수 없습니다. 클라우드 IP 차단 해제를 위해 cookies.txt 설정이 필요합니다. (원인: {audio_err})")
         else:
-            update_job_status(job_id, "transcribing", "웹 페이지 텍스트 추출 중 (Jina Reader)...")
+            update_job_status(job_id, "transcribing", make_progress_payload(1, 4, "웹 문서 텍스트 추출", 15, "웹 페이지 텍스트 추출 중 (Jina Reader)..."))
             transcript, raw_title = await loop.run_in_executor(None, extract_text_from_web, url)
             import hashlib
             url_hash = hashlib.md5(url.encode()).hexdigest()
@@ -220,10 +244,9 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
             
         tutor_persona = None
         profile_result = {}
-        if is_document:
-            length_preset = "문서 원본 번역"
-        else:
-            update_job_status(job_id, "analyzing_context", "AI가 영상 성격을 분석하여 최적의 톤과 페르소나를 계산 중...")
+        # P1-10: PDF/웹 문서 입력 시에도 사용자가 선택한 프리셋을 존중 (명시적으로 "문서 원본 번역"을 선택한 경우에만 번역 모드)
+        if length_preset != "문서 원본 번역":
+            update_job_status(job_id, "analyzing_context", make_progress_payload(1, 4, "콘텐츠 성격 분석", 26, "AI가 콘텐츠 성격을 분석하여 최적의 톤과 페르소나를 계산 중..."))
             profile_result = await loop.run_in_executor(None, profile_content, transcript, provider) or {}
             
             if length_preset == "Auto":
@@ -259,7 +282,21 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
             except Exception as e:
                 print(f"Failed to upload transcript for Context Caching: {e}")
             
-        update_job_status(job_id, "generating_outline", "목차 구조 설계 중...")
+        # 1. 목차 생성 전, 영문 원제인 경우 한국어로 사전 번역 수행 (자연스러운 한국어 목차 및 챕터 일관성 보장)
+        translated_title = raw_title
+        if not file_paths and raw_title:
+            try:
+                update_job_status(job_id, "translating_title", make_progress_payload(2, 4, "제목 번역 및 목차 설계", 30, f"영상 제목 한국어 번역 중..."))
+                snippet_text = transcript[:3000] if transcript else ""
+                translated_title = await loop.run_in_executor(
+                    None, translate_title, raw_title, provider, snippet_text
+                )
+                print(f"[Title Translation Pre-flight] '{raw_title}' -> '{translated_title}'")
+            except Exception as tr_err:
+                print(f"[Translate Warning] Title translation failed: {tr_err}. Using raw_title.")
+                translated_title = raw_title
+
+        update_job_status(job_id, "generating_outline", make_progress_payload(2, 4, "제목 번역 및 목차 설계", 38, "핵심 챕터 목차 구조 설계 중..."))
         sections = await loop.run_in_executor(
             None, 
             generate_outline, 
@@ -271,7 +308,7 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
             video_chapters,
             custom_api_key,
             custom_base_url,
-            raw_title
+            translated_title
         )
         
         # 2중 안전 가드레일: 목차 제목에 괄호나 잡음이 남아있을 경우 완전 소거
@@ -315,18 +352,62 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                     if is_valid:
                         print(f"[Harness] Valid checkpoint loaded for {section_title}, skipping API call.")
                         document[section_title] = cached_cp
+                        completed_cnt = len(document)
+                        pct = 40 + int((completed_cnt / total_sections) * 50)
+                        update_job_status(
+                            job_id,
+                            "generating_chapters",
+                            make_progress_payload(
+                                step_index=3,
+                                total_steps=4,
+                                step_title="챕터별 맞춤형 가이드 작성",
+                                percent=pct,
+                                text=f"[{completed_cnt}/{total_sections}] 챕터 작성 완료",
+                                current_chapter=section_title,
+                                chapters_completed=completed_cnt,
+                                total_chapters=total_sections
+                            )
+                        )
                         return
                     else:
                         print(f"[Harness] Checkpoint for {section_title} was invalid/tag-only. Re-generating...")
 
-                update_job_status(job_id, "generating_chapters", f"[{idx+1}/{total_sections}] 챕터 생성 중...")
+                pct_start = 40 + int((idx / total_sections) * 50)
+                update_job_status(
+                    job_id,
+                    "generating_chapters",
+                    make_progress_payload(
+                        step_index=3,
+                        total_steps=4,
+                        step_title="챕터별 맞춤형 가이드 작성",
+                        percent=pct_start,
+                        text=f"[{idx+1}/{total_sections}] {section_title} 작성 중...",
+                        current_chapter=section_title,
+                        chapters_completed=len(document),
+                        total_chapters=total_sections
+                    )
+                )
+                # P2-04: 공식 챕터 타임스탬프 구간 [start_time, next_start_time) 전달
+                ch_start_sec = None
+                ch_end_sec = None
+                if video_chapters and len(video_chapters) == total_sections:
+                    raw_start = video_chapters[idx].get("start_time")
+                    if isinstance(raw_start, (int, float)):
+                        ch_start_sec = float(raw_start)
+                        if idx + 1 < total_sections:
+                            raw_next = video_chapters[idx + 1].get("start_time")
+                            if isinstance(raw_next, (int, float)) and float(raw_next) > ch_start_sec:
+                                ch_end_sec = float(raw_next)
+
                 content = await async_generate_chapter_content(
                     section_title, master_summary, provider, idx, total_sections, 
                     length_preset, analogy_preset, learner_profile, url_hash,
                     tutor_persona, force_refresh,
                     custom_api_key=custom_api_key,
                     custom_base_url=custom_base_url,
-                    raw_title=raw_title
+                    raw_title=translated_title,
+                    chapter_start_sec=ch_start_sec,
+                    chapter_end_sec=ch_end_sec,
                 )
                 if content and content.strip():
                     document[section_title] = content
@@ -338,46 +419,94 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                         f"> [!WARNING]\n"
                         f"> 챕터 내용을 생성하는 중 응답이 비어 있었습니다. 다시 생성을 시도해 주세요."
                     )
+
+                completed_cnt = len(document)
+                pct_done = 40 + int((completed_cnt / total_sections) * 50)
+                update_job_status(
+                    job_id,
+                    "generating_chapters",
+                    make_progress_payload(
+                        step_index=3,
+                        total_steps=4,
+                        step_title="챕터별 맞춤형 가이드 작성",
+                        percent=pct_done,
+                        text=f"[{completed_cnt}/{total_sections}] {section_title} 완료",
+                        current_chapter=section_title,
+                        chapters_completed=completed_cnt,
+                        total_chapters=total_sections
+                    )
+                )
                 
         tasks = [process_section(i, section) for i, section in enumerate(sections)]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         
+        chapter_metadata = {}
+        fallback_marker = "<!-- studyguide:fallback -->"
         for i, res in enumerate(results):
             section_title = sections[i]
-            if isinstance(res, Exception) or section_title not in document or not str(document.get(section_title, "")).strip():
+            raw_content = str(document.get(section_title, "")) if section_title in document else ""
+            if raw_content.startswith(fallback_marker):
+                document[section_title] = raw_content[len(fallback_marker):].lstrip("\n")
+                chapter_metadata[section_title] = {
+                    "status": "fallback",
+                    "reason": "AI 챕터 생성에 실패하여 기본 템플릿이 사용되었습니다.",
+                }
+            elif isinstance(res, Exception) or section_title not in document or not raw_content.strip():
                 print(f"Warning: Section {i+1} failed completely despite retries: {res if isinstance(res, Exception) else 'missing content'}. Applying Heuristic Safe Fallback.")
                 snippet = master_summary if isinstance(master_summary, str) and not master_summary.startswith("GEMINI_FILE_URI::") else ""
                 clean_lines = [l.strip() for l in snippet.split("\n") if len(l.strip()) > 20 and not l.strip().startswith(("#", "[", "http"))]
-                fallback_body = "\n\n".join(clean_lines[:6]) if clean_lines else f"**{section_title}**의 주요 개념과 학습 포인트를 정리합니다."
+                fallback_body = "\n\n".join(clean_lines[:6]) if clean_lines else f"다루고자 하는 핵심 개념과 주요 학습 내용을 체계적으로 다룹니다."
+                
+                clean_t = re.sub(r'\(.*?\)', '', section_title).strip() or section_title
+                clean_t = re.sub(r'^[0-9]+[\.\s\-]+', '', clean_t).strip() or clean_t
+                topic_phrase = re.sub(r'^(?:도입|개요|실전\s*(?:적용|제언)|핵심\s*(?:요약|정리|분석)|최종\s*점검|안정성\s*확보|종합\s*고찰)\s*[:：\-]\s*', '', clean_t).strip()
+                topic_phrase = re.sub(r'[?\.]$', '', topic_phrase).strip() or clean_t
+
                 document[section_title] = (
                     f"## {section_title}\n\n"
-                    f"**{section_title}**의 핵심 개념과 주요 학습 내용을 체계적으로 다룹니다.\n\n"
+                    f"**{topic_phrase}**에 관한 핵심 개념과 주요 학습 내용을 체계적으로 다룹니다.\n\n"
                     f"### 1. 도입 및 핵심 배경\n"
-                    f"{section_title}은 시스템과 지식 체계에서 중요한 비중을 차지하는 주제입니다. "
+                    f"이 파트는 전체 주제의 맥락과 기본 원리를 체계적으로 이해하는 데 중요한 비중을 차지합니다. "
                     f"이 개념을 충실히 학습함으로써 전반적인 맥락과 핵심 원리를 명확하게 이해할 수 있습니다.\n\n"
                     f"### 2. 세부 내용 및 요약\n"
                     f"{fallback_body}\n\n"
                     f"> **💡 핵심 인사이트**\n"
-                    f"> {section_title}의 학습 핵심은 각 구성 요소의 역할과 상호작용 흐름을 파악하는 데 있습니다.\n\n"
-                    f"### 3. 실무 팁 & 주의사항\n"
+                    f"> {topic_phrase}의 학습 핵심은 각 구성 요소의 역할과 상호작용 흐름을 파악하는 데 있습니다.\n\n"
+                    f"### 3. 실무 활용 팁 & 주의사항\n"
                     f"- 개념 적용 전 요구사항과 예외 경계 조건을 반드시 사전 검토하십시오.\n"
                     f"- 실무 환경에서의 재현성을 높이기 위해 단계별 체크리스트를 활용하는 것이 좋습니다."
                 )
+                chapter_metadata[section_title] = {
+                    "status": "fallback",
+                    "reason": "챕터 생성 예외로 기본 템플릿이 사용되었습니다.",
+                }
+            else:
+                chapter_metadata[section_title] = {"status": "ok"}
         
         job = get_job(job_id)
         if job and job.get("status") == "cancelled":
             print(f"Job {job_id} cancelled.")
             return
         
-        if not file_paths:
-            translated_title = await loop.run_in_executor(None, translate_title, raw_title, provider, transcript)
-        else:
+        # 이미 목차 생성 전 사전 번역된 translated_title 사용
+        if not translated_title:
             translated_title = raw_title
         
-        update_job_status(job_id, "generating_chapters", "마무리 중...")
+        update_job_status(
+            job_id, 
+            "generating_chapters", 
+            make_progress_payload(
+                step_index=4,
+                total_steps=4,
+                step_title="최종 검증 및 학습 서재 등록",
+                percent=95,
+                text="가이드 최종 취합 및 학습 서재 등록 중...",
+                chapters_completed=total_sections,
+                total_chapters=total_sections
+            )
+        )
 
         # Job complete
-        update_job_status(job_id, "completed", "생성 완료!")
         finish_job(job_id, document, url, translated_title)
         
         generation_time_sec = int(time.time() - start_time)
@@ -385,19 +514,41 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
         save_study_guide(
             job_id, url, translated_title, "", provider, document, learner_profile, pm, 
             generation_time_sec, length_preset, analogy_preset, str(video_duration),
-            user_id=request_data.get("user_id")
+            user_id=request_data.get("user_id"),
+            chapter_metadata=chapter_metadata,
         )
         
     except Exception as e:
         error_msg = f"{str(e)}\n{traceback.format_exc()}"
         print(f"Job {job_id} failed with error: {error_msg}")
-        fail_job(job_id, error_msg)
+        try:
+            fail_job(job_id, error_msg)
+        except Exception as fail_err:
+            print(f"[CRITICAL] Failed to mark job {job_id} as failed: {fail_err}")
+    finally:
+        # P2-01: 작업 종료 후 업로드 임시 파일 정리
+        if file_paths:
+            for fp in file_paths:
+                try:
+                    if fp and os.path.isfile(fp):
+                        os.remove(fp)
+                except Exception as rm_err:
+                    print(f"[Cleanup Warning] Failed to remove temp file {fp}: {rm_err}")
 
 
 @celery_app.task(bind=True)
 def celery_generate_guide_task(self, job_id: str, request_data: dict, file_paths: list = None):
     # Run the async logic in a synchronous Celery task
-    asyncio.run(async_generate_guide(job_id, request_data, file_paths))
+    try:
+        asyncio.run(async_generate_guide(job_id, request_data, file_paths))
+    except Exception as e:
+        from backend.services.job_manager import fail_job
+        error_msg = f"Celery task failed: {str(e)}\n{traceback.format_exc()}"
+        try:
+            fail_job(job_id, error_msg)
+        except Exception as fail_err:
+            print(f"[CRITICAL] Celery fail_job fallback error for {job_id}: {fail_err}")
+        raise
 
 @celery_app.task(bind=True)
 def celery_batch_pregenerate_task(self, batch_id: str):
