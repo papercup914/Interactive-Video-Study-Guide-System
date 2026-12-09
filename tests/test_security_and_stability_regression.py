@@ -681,4 +681,132 @@ def test_p2_08_single_worker_queue_concurrency_and_cancel():
     asyncio.run(_run_scenario())
 
 
+def test_n1_guide_start_auth_byok_validation_and_xff_ignored(client):
+    """N1: /api/guide/start 인증 필수, X-Forwarded-For 미신뢰, BYOK 키 형식 검증 및 profiling/title 키 전달 검증"""
+    from types import SimpleNamespace
+    from backend.routers.guide import _resolve_quota_bucket, _is_valid_byok_key
+    from backend.services.llm.profiling import profile_content, translate_title
+
+    # 1. 무인증 /api/guide/start -> 401
+    res_unauth = client.post(
+        "/api/guide/start",
+        data={"url": "https://example.com/article", "provider": "Google Gemini"},
+    )
+    assert res_unauth.status_code == 401
+
+    # 2. 임의 짧은 문자열("x") BYOK 키는 400 차단
+    headers = {"Authorization": f"Bearer {_make_jwt('user-n1-byok')}"}
+    res_bad_key = client.post(
+        "/api/guide/start",
+        data={
+            "url": "https://example.com/article",
+            "provider": "Google Gemini",
+            "custom_api_key": "x",
+        },
+        headers=headers,
+    )
+    assert res_bad_key.status_code == 400
+    assert _is_valid_byok_key("x") is False
+    assert _is_valid_byok_key("has space inside key 12345") is False
+    assert _is_valid_byok_key("sk-valid-test-api-key-1234567890") is True
+
+    # 3. X-Forwarded-For 스푸핑 무시 -> request.client.host 기준 버킷 고정
+    req1 = SimpleNamespace(
+        headers={"X-Forwarded-For": "1.1.1.1"},
+        client=SimpleNamespace(host="198.51.100.10"),
+    )
+    req2 = SimpleNamespace(
+        headers={"X-Forwarded-For": "2.2.2.2"},
+        client=SimpleNamespace(host="198.51.100.10"),
+    )
+    assert _resolve_quota_bucket(req1, None) == "anon:198.51.100.10"
+    assert _resolve_quota_bucket(req1, None) == _resolve_quota_bucket(req2, None)
+
+    # 4. BYOK 요청 시 profile_content / translate_title에 custom_api_key 전달 검증
+    captured = {}
+
+    def _fake_get_gemini_client(custom_api_key=None):
+        captured["gemini_key"] = custom_api_key
+        raise RuntimeError("stop-after-capture")
+
+    with patch("backend.services.llm.profiling.get_gemini_client", side_effect=_fake_get_gemini_client):
+        profile_content(
+            "테스트 본문입니다.",
+            "Google Gemini",
+            custom_api_key="AIzaSyTestCustomKey1234567890",
+        )
+    assert captured.get("gemini_key") == "AIzaSyTestCustomKey1234567890"
+
+    captured.clear()
+    with patch("backend.services.llm.profiling.get_gemini_client", side_effect=_fake_get_gemini_client):
+        translate_title(
+            "Introduction to Transformers",
+            "Google Gemini",
+            custom_api_key="AIzaSyTestCustomKey1234567890",
+        )
+    assert captured.get("gemini_key") == "AIzaSyTestCustomKey1234567890"
+
+
+def test_n2_async_generate_guide_does_not_block_event_loop():
+    """N2: async_generate_guide 실행 중 동기 DB/추출 지연이 발생해도 이벤트 루프(/health) 응답 지연 0.1s 미만 검증"""
+    from backend.services.tasks import async_generate_guide
+
+    async def _run_check():
+        jid = f"job_n2_{uuid.uuid4().hex[:8]}"
+        create_job(jid, user_id="u-n2", url="https://example.com/slow")
+
+        def _slow_update(*args, **kwargs):
+            time.sleep(0.15)
+
+        def _slow_extract(url):
+            time.sleep(0.15)
+            return ("본문 텍스트 " * 50, "Slow Page")
+
+        async def _fake_chapter(*args, **kwargs):
+            await asyncio.sleep(0.01)
+            return "## 테스트 챕터\n\n충분히 긴 설명입니다."
+
+        max_tick_lag = 0.0
+        stop_probe = False
+
+        async def _event_loop_probe():
+            nonlocal max_tick_lag
+            while not stop_probe:
+                t0 = time.monotonic()
+                await asyncio.sleep(0.01)
+                lag = (time.monotonic() - t0) - 0.01
+                if lag > max_tick_lag:
+                    max_tick_lag = lag
+
+        probe_task = asyncio.create_task(_event_loop_probe())
+        try:
+            with patch("backend.services.job_manager.update_job_status", side_effect=_slow_update), \
+                 patch("backend.services.source.extract_text_from_web", side_effect=_slow_extract), \
+                 patch("backend.services.llm.profile_content", return_value={}), \
+                 patch("backend.services.llm.translate_title", return_value="느린 페이지"), \
+                 patch("backend.services.llm.generate_outline", return_value=["1. 개요"]), \
+                 patch("backend.services.llm.async_generate_chapter_content", side_effect=_fake_chapter), \
+                 patch("backend.services.job_manager.finish_job", side_effect=_slow_update), \
+                 patch("backend.services.job_manager.save_study_guide", side_effect=_slow_update):
+                await async_generate_guide(
+                    jid,
+                    {
+                        "url": "https://example.com/slow",
+                        "provider": "OpenAI (GPT-4o)",
+                        "length_preset": "핵심 요약",
+                        "analogy_preset": "비유 없음",
+                        "user_id": "u-n2",
+                    },
+                )
+        finally:
+            stop_probe = True
+            await probe_task
+            delete_job(jid)
+
+        assert max_tick_lag < 0.1, f"이벤트 루프 블로킹 감지: max_tick_lag={max_tick_lag:.3f}s"
+
+    asyncio.run(_run_check())
+
+
+
 

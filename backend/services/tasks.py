@@ -144,7 +144,12 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                     current_title = current_title[len(f"{job_id}_"):]
                 
                 pct = 10 + int(((i + 1) / len(file_paths)) * 12)
-                update_job_status(job_id, "transcribing", make_progress_payload(1, 4, "문서 및 텍스트 추출", pct, f"[{i+1}/{len(file_paths)}] {current_title} 텍스트 추출 중..."))
+                await asyncio.to_thread(
+                    update_job_status,
+                    job_id,
+                    "transcribing",
+                    make_progress_payload(1, 4, "문서 및 텍스트 추출", pct, f"[{i+1}/{len(file_paths)}] {current_title} 텍스트 추출 중..."),
+                )
                 
                 if pdf_parsing_method == "option_c":
                     provider = "Google Gemini"
@@ -171,7 +176,12 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
             url_hash = get_url_hash(canonical_url)
 
             # 1. 메타데이터(제목, 재생 시간, 공식 챕터)를 최우선으로 먼저 추출
-            update_job_status(job_id, "transcribing", make_progress_payload(1, 4, "자막 및 음성 추출", 8, "유튜브 메타데이터 및 챕터 정보 확인 중..."))
+            await asyncio.to_thread(
+                update_job_status,
+                job_id,
+                "transcribing",
+                make_progress_payload(1, 4, "자막 및 음성 추출", 8, "유튜브 메타데이터 및 챕터 정보 확인 중..."),
+            )
             metadata = await loop.run_in_executor(None, get_video_metadata, canonical_url)
             if metadata and metadata.get("title") and metadata["title"] != "제목 알 수 없음":
                 raw_title = metadata["title"]
@@ -182,7 +192,12 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                 try:
                     import requests
                     o_url = f"https://www.youtube.com/oembed?url={canonical_url}&format=json"
-                    res = requests.get(o_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
+                    res = await asyncio.to_thread(
+                        requests.get,
+                        o_url,
+                        headers={"User-Agent": "Mozilla/5.0"},
+                        timeout=5,
+                    )
                     if res.status_code == 200:
                         otitle = res.json().get("title")
                         if otitle:
@@ -195,20 +210,40 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                 raw_title = "유튜브 학습 가이드"
 
             # 2. 자막(Transcript) 추출 (Innertube 모바일 API -> 쿠키 세션 -> 기본 세션 -> yt-dlp)
-            update_job_status(job_id, "transcribing", make_progress_payload(1, 4, "자막 및 음성 추출", 15, "유튜브 자막 추출 중..."))
+            await asyncio.to_thread(
+                update_job_status,
+                job_id,
+                "transcribing",
+                make_progress_payload(1, 4, "자막 및 음성 추출", 15, "유튜브 자막 추출 중..."),
+            )
             transcript = await loop.run_in_executor(None, get_youtube_transcript, canonical_url)
             
             # 3. 자막이 없는 경우 오디오 다운로드 후 AI 음성 인식(Whisper/Gemini) 실행
             if not transcript or len(transcript.strip()) < 50:
-                update_job_status(job_id, "downloading_audio", make_progress_payload(1, 4, "자막 및 음성 추출", 18, "자막 없음. 오디오 다운로드 시도 중..."))
+                await asyncio.to_thread(
+                    update_job_status,
+                    job_id,
+                    "downloading_audio",
+                    make_progress_payload(1, 4, "자막 및 음성 추출", 18, "자막 없음. 오디오 다운로드 시도 중..."),
+                )
                 try:
                     audio_path = await loop.run_in_executor(None, download_audio, canonical_url)
-                    update_job_status(job_id, "transcribing", make_progress_payload(1, 4, "자막 및 음성 추출", 22, "오디오 텍스트 변환(Whisper/Gemini) 중..."))
+                    await asyncio.to_thread(
+                        update_job_status,
+                        job_id,
+                        "transcribing",
+                        make_progress_payload(1, 4, "자막 및 음성 추출", 22, "오디오 텍스트 변환(Whisper/Gemini) 중..."),
+                    )
                     transcript = await loop.run_in_executor(None, process_audio, audio_path, provider)
                     url_hash = os.path.splitext(os.path.basename(audio_path))[0]
                 except Exception as audio_err:
                     print(f"[Tasks] YouTube audio download failed/blocked: {audio_err}. Falling back to Jina Reader...")
-                    update_job_status(job_id, "transcribing", make_progress_payload(1, 4, "자막 및 음성 추출", 20, "클라우드 환경 우회: 웹 분석 엔진(Jina Reader)으로 영상 정보 추출 중..."))
+                    await asyncio.to_thread(
+                        update_job_status,
+                        job_id,
+                        "transcribing",
+                        make_progress_payload(1, 4, "자막 및 음성 추출", 20, "클라우드 환경 우회: 웹 분석 엔진(Jina Reader)으로 영상 정보 추출 중..."),
+                    )
                     try:
                         jina_text, jina_title = await loop.run_in_executor(None, extract_text_from_web, canonical_url)
                         # 유튜브 페이지를 Jina로 긁었을 때 약관/푸터 찌꺼기 텍스트인지 철저히 검증
@@ -235,7 +270,12 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                         print(f"[Tasks] All YouTube extraction methods failed: {jina_err}")
                         raise ValueError(f"유튜브 영상의 자막 및 오디오를 가져올 수 없습니다. 클라우드 IP 차단 해제를 위해 cookies.txt 설정이 필요합니다. (원인: {audio_err})")
         else:
-            update_job_status(job_id, "transcribing", make_progress_payload(1, 4, "웹 문서 텍스트 추출", 15, "웹 페이지 텍스트 추출 중 (Jina Reader)..."))
+            await asyncio.to_thread(
+                update_job_status,
+                job_id,
+                "transcribing",
+                make_progress_payload(1, 4, "웹 문서 텍스트 추출", 15, "웹 페이지 텍스트 추출 중 (Jina Reader)..."),
+            )
             transcript, raw_title = await loop.run_in_executor(None, extract_text_from_web, url)
             import hashlib
             url_hash = hashlib.md5(url.encode()).hexdigest()
@@ -245,8 +285,19 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
         profile_result = {}
         # P1-10: PDF/웹 문서 입력 시에도 사용자가 선택한 프리셋을 존중 (명시적으로 "문서 원본 번역"을 선택한 경우에만 번역 모드)
         if length_preset != "문서 원본 번역":
-            update_job_status(job_id, "analyzing_context", make_progress_payload(1, 4, "콘텐츠 성격 분석", 26, "AI가 콘텐츠 성격을 분석하여 최적의 톤과 페르소나를 계산 중..."))
-            profile_result = await loop.run_in_executor(None, profile_content, transcript, provider) or {}
+            await asyncio.to_thread(
+                update_job_status,
+                job_id,
+                "analyzing_context",
+                make_progress_payload(1, 4, "콘텐츠 성격 분석", 26, "AI가 콘텐츠 성격을 분석하여 최적의 톤과 페르소나를 계산 중..."),
+            )
+            profile_result = await asyncio.to_thread(
+                profile_content,
+                transcript,
+                provider,
+                custom_api_key=custom_api_key,
+                custom_base_url=custom_base_url,
+            ) or {}
             
             if length_preset == "Auto":
                 length_preset = profile_result.get("length_preset", "적당한 설명")
@@ -259,22 +310,30 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
             
         master_summary = transcript
         
-        # 앱 토큰 절감 방안: Gemini Context Caching 도입
-        if is_gemini_provider(provider):
+        # 앱 토큰 절감 방안: Gemini Context Caching 도입 (BYOK custom_base_url 요청 시 Google Files API 업로드 생략)
+        if is_gemini_provider(provider) and not custom_base_url:
             from backend.services.llm import get_gemini_client
             try:
-                update_job_status(job_id, "uploading_cache", "Gemini Context Caching을 위해 텍스트 업로드 중...")
+                await asyncio.to_thread(
+                    update_job_status,
+                    job_id,
+                    "uploading_cache",
+                    "Gemini Context Caching을 위해 텍스트 업로드 중...",
+                )
                 txt_path = f"backend/data/{url_hash}_transcript.txt"
-                with open(txt_path, "w", encoding="utf-8") as f:
-                    f.write(master_summary)
+                def _write_transcript_file(path: str, content: str):
+                    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(content)
+                await asyncio.to_thread(_write_transcript_file, txt_path, master_summary)
                 
-                client = get_gemini_client()
-                uploaded_file = client.files.upload(file=txt_path)
+                client = get_gemini_client(custom_api_key=custom_api_key)
+                uploaded_file = await asyncio.to_thread(client.files.upload, file=txt_path)
                 
                 # ACTIVE 상태가 될 때까지 폴링 대기
                 while uploaded_file.state.name == "PROCESSING":
                     await asyncio.sleep(2)
-                    uploaded_file = client.files.get(name=uploaded_file.name)
+                    uploaded_file = await asyncio.to_thread(client.files.get, name=uploaded_file.name)
                     
                 if uploaded_file.state.name == "ACTIVE":
                     master_summary = f"GEMINI_FILE_URI::{uploaded_file.name}"
@@ -285,17 +344,32 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
         translated_title = raw_title
         if not file_paths and raw_title:
             try:
-                update_job_status(job_id, "translating_title", make_progress_payload(2, 4, "제목 번역 및 목차 설계", 30, f"영상 제목 한국어 번역 중..."))
+                await asyncio.to_thread(
+                    update_job_status,
+                    job_id,
+                    "translating_title",
+                    make_progress_payload(2, 4, "제목 번역 및 목차 설계", 30, f"영상 제목 한국어 번역 중..."),
+                )
                 snippet_text = transcript[:3000] if transcript else ""
-                translated_title = await loop.run_in_executor(
-                    None, translate_title, raw_title, provider, snippet_text
+                translated_title = await asyncio.to_thread(
+                    translate_title,
+                    raw_title,
+                    provider,
+                    snippet_text,
+                    custom_api_key=custom_api_key,
+                    custom_base_url=custom_base_url,
                 )
                 print(f"[Title Translation Pre-flight] '{raw_title}' -> '{translated_title}'")
             except Exception as tr_err:
                 print(f"[Translate Warning] Title translation failed: {tr_err}. Using raw_title.")
                 translated_title = raw_title
 
-        update_job_status(job_id, "generating_outline", make_progress_payload(2, 4, "제목 번역 및 목차 설계", 38, "핵심 챕터 목차 구조 설계 중..."))
+        await asyncio.to_thread(
+            update_job_status,
+            job_id,
+            "generating_outline",
+            make_progress_payload(2, 4, "제목 번역 및 목차 설계", 38, "핵심 챕터 목차 구조 설계 중..."),
+        )
         sections = await loop.run_in_executor(
             None, 
             generate_outline, 
@@ -324,14 +398,14 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
         
         completed_chapters = {}
         if not force_refresh:
-            completed_chapters = get_completed_chapters(job_id)
+            completed_chapters = await asyncio.to_thread(get_completed_chapters, job_id)
         
         concurrency_limit = int(os.getenv("CHAPTER_GENERATION_CONCURRENCY", "3"))
         semaphore = asyncio.Semaphore(concurrency_limit)
         
         async def process_section(idx: int, section_title: str):
             async with semaphore:
-                job = get_job(job_id)
+                job = await asyncio.to_thread(get_job, job_id)
                 if job and job.get("status") == "cancelled":
                     return
                 
@@ -353,7 +427,8 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                         document[section_title] = cached_cp
                         completed_cnt = len(document)
                         pct = 40 + int((completed_cnt / total_sections) * 50)
-                        update_job_status(
+                        await asyncio.to_thread(
+                            update_job_status,
                             job_id,
                             "generating_chapters",
                             make_progress_payload(
@@ -372,7 +447,8 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                         print(f"[Harness] Checkpoint for {section_title} was invalid/tag-only. Re-generating...")
 
                 pct_start = 40 + int((idx / total_sections) * 50)
-                update_job_status(
+                await asyncio.to_thread(
+                    update_job_status,
                     job_id,
                     "generating_chapters",
                     make_progress_payload(
@@ -411,7 +487,7 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                 if content and content.strip():
                     document[section_title] = content
                     if length_preset == "문서 원본 번역" or validate_chapter_narrative(content, min_chars=cp_min_chars, min_narrative_chars=cp_min_narrative)[0]:
-                        save_chapter_checkpoint(job_id, section_title, content)
+                        await asyncio.to_thread(save_chapter_checkpoint, job_id, section_title, content)
                 else:
                     document[section_title] = (
                         f"# {section_title}\n\n"
@@ -421,7 +497,8 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
 
                 completed_cnt = len(document)
                 pct_done = 40 + int((completed_cnt / total_sections) * 50)
-                update_job_status(
+                await asyncio.to_thread(
+                    update_job_status,
                     job_id,
                     "generating_chapters",
                     make_progress_payload(
@@ -482,7 +559,7 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
             else:
                 chapter_metadata[section_title] = {"status": "ok"}
         
-        job = get_job(job_id)
+        job = await asyncio.to_thread(get_job, job_id)
         if job and job.get("status") == "cancelled":
             print(f"Job {job_id} cancelled.")
             return
@@ -491,7 +568,8 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
         if not translated_title:
             translated_title = raw_title
         
-        update_job_status(
+        await asyncio.to_thread(
+            update_job_status,
             job_id, 
             "generating_chapters", 
             make_progress_payload(
@@ -506,11 +584,12 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
         )
 
         # Job complete
-        finish_job(job_id, document, url, translated_title)
+        await asyncio.to_thread(finish_job, job_id, document, url, translated_title)
         
         generation_time_sec = int(time.time() - start_time)
         pm = profile_result.get("profile_message", "")
-        save_study_guide(
+        await asyncio.to_thread(
+            save_study_guide,
             job_id, url, translated_title, "", provider, document, learner_profile, pm, 
             generation_time_sec, length_preset, analogy_preset, str(video_duration),
             user_id=request_data.get("user_id"),
@@ -521,7 +600,7 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
         error_msg = f"{str(e)}\n{traceback.format_exc()}"
         print(f"Job {job_id} failed with error: {error_msg}")
         try:
-            fail_job(job_id, error_msg)
+            await asyncio.to_thread(fail_job, job_id, error_msg)
         except Exception as fail_err:
             print(f"[CRITICAL] Failed to mark job {job_id} as failed: {fail_err}")
     finally:

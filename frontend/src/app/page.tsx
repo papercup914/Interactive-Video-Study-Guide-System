@@ -459,13 +459,6 @@ export default function Home() {
     }
   };
 
-  useEffect(() => {
-    fetchQuota();
-    if (status === "idle" || status === "completed") {
-      fetchHistory();
-    }
-  }, [status]);
-
   const fetchHistory = async () => {
     try {
       let token: string | undefined = undefined;
@@ -505,6 +498,13 @@ export default function Home() {
       setLoadingHistory(false);
     }
   };
+
+  useEffect(() => {
+    fetchQuota();
+    if (status === "idle" || status === "completed") {
+      fetchHistory();
+    }
+  }, [status]);
 
   // 비디오 단위로 그룹핑된 리스트
   const groupedGuides = useMemo(() => {

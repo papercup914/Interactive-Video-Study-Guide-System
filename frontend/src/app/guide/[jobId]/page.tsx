@@ -470,7 +470,7 @@ export default function GuideViewer({ params }: { params: Promise<{ jobId: strin
     if (!document || !selection.section || !selection.text) return;
     
     let tagStart = `<${type}>`;
-    let tagEnd = `</${type}>`;
+    const tagEnd = `</${type}>`;
     
     if (type === 'margin-note') {
       const note = window.prompt("포스트잇에 남길 메모를 입력하세요 (10~20자 내외):");

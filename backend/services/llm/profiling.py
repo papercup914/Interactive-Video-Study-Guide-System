@@ -1,5 +1,6 @@
 import os
 import json
+from typing import Optional
 from backend.services.llm.clients import (
     get_gemini_client,
     get_openai_client,
@@ -102,7 +103,13 @@ def generate_answer(selected_text: str, context: str, question: str, provider: s
             )
             return response.text
 
-def translate_title(title: str, provider: str, context_text: str = "") -> str:
+def translate_title(
+    title: str,
+    provider: str,
+    context_text: str = "",
+    custom_api_key: Optional[str] = None,
+    custom_base_url: Optional[str] = None,
+) -> str:
     """
     원본 영상의 제목과 맥락을 분석하여 BZCF 스타일의 [타깃 뱃지] + 직관적 훅 타이틀을 생성합니다.
     """
@@ -129,7 +136,7 @@ def translate_title(title: str, provider: str, context_text: str = "") -> str:
     model_id = settings.selected_gemini_version or "gemini-3.5-flash-lite"
     try:
         if is_gemini_provider(provider):
-            client = get_gemini_client()
+            client = get_gemini_client(custom_api_key=custom_api_key)
             response = safe_gemini_generate_content(
                 client=client,
                 model=model_id,
@@ -139,14 +146,19 @@ def translate_title(title: str, provider: str, context_text: str = "") -> str:
         else:
             target_model = _normalize_openai_model(provider)
             candidate_models = [target_model]
-            for m in ("google/gemma-4-26b-a4b-it:free", "nex-agi/nex-n2.5-pro:free", "nvidia/nemotron-3.5-lightning:free"):
-                if m not in candidate_models:
-                    candidate_models.append(m)
+            if not custom_api_key:
+                for m in ("google/gemma-4-26b-a4b-it:free", "nex-agi/nex-n2.5-pro:free", "nvidia/nemotron-3.5-lightning:free"):
+                    if m not in candidate_models:
+                        candidate_models.append(m)
             
-            client = get_openai_client(provider)
+            client = get_openai_client(provider, custom_api_key=custom_api_key, custom_base_url=custom_base_url)
             for cur_m in candidate_models:
-                # OpenRouter 무료 모델 분기
-                cur_client = get_openai_client("openrouter") if (":free" in cur_m or "openrouter" in cur_m) else client
+                # OpenRouter 무료 모델 분기 (BYOK 시 사용자 클라이언트 유지)
+                cur_client = (
+                    get_openai_client("openrouter")
+                    if (not custom_api_key and (":free" in cur_m or "openrouter" in cur_m))
+                    else client
+                )
                 try:
                     response = cur_client.chat.completions.create(
                         model=cur_m,
@@ -219,7 +231,12 @@ def extract_image_keyword(title: str, provider: str) -> str:
         print(f"Keyword extraction failed: {str(e)}")
         return "study"
 
-def profile_content(context_data: str, provider: str) -> dict:
+def profile_content(
+    context_data: str,
+    provider: str,
+    custom_api_key: Optional[str] = None,
+    custom_base_url: Optional[str] = None,
+) -> dict:
     """
     Analyzes the beginning of the transcript to dynamically profile the content type 
     and recommend optimal generation settings.
@@ -249,7 +266,7 @@ def profile_content(context_data: str, provider: str) -> dict:
     model_id = settings.selected_gemini_version or "gemini-3.5-flash-lite"
     try:
         if is_gemini_provider(provider):
-            client = get_gemini_client()
+            client = get_gemini_client(custom_api_key=custom_api_key)
             response = safe_gemini_generate_content(
                 client=client,
                 model=model_id,
@@ -258,7 +275,7 @@ def profile_content(context_data: str, provider: str) -> dict:
             raw_text = response.text.strip()
         else:
             try:
-                client = get_openai_client(provider)
+                client = get_openai_client(provider, custom_api_key=custom_api_key, custom_base_url=custom_base_url)
                 target_model = _normalize_openai_model(provider)
                 response = client.chat.completions.create(
                     model=target_model,
@@ -269,6 +286,9 @@ def profile_content(context_data: str, provider: str) -> dict:
                 )
                 raw_text = response.choices[0].message.content.strip()
             except Exception:
+                # N1: BYOK 요청 실패 시 서버 Gemini 키로 폴백하지 않음
+                if custom_api_key:
+                    raise
                 client = get_gemini_client()
                 response = safe_gemini_generate_content(
                     client=client,

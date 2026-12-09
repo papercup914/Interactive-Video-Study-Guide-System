@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import Link from "next/link";
+import { useAdminAuth } from "@/app/admin/layout";
 import { 
   Play, 
   RotateCw, 
@@ -67,6 +68,8 @@ interface BatchJob {
 }
 
 export default function BatchGeneratorPage() {
+  const { getAdminHeaders } = useAdminAuth();
+
   // Input Form States
   const [url, setUrl] = useState("");
   const [provider, setProvider] = useState("Google Gemini");
@@ -99,7 +102,9 @@ export default function BatchGeneratorPage() {
   // Fetch recent batches list
   const fetchBatchList = useCallback(async () => {
     try {
-      const res = await fetch("/api/admin/batch/list/all");
+      const res = await fetch("/api/admin/batch/list/all", {
+        headers: { ...getAdminHeaders() },
+      });
       if (res.ok) {
         const data = await res.json();
         setAllBatches(data.batches || []);
@@ -110,7 +115,7 @@ export default function BatchGeneratorPage() {
     } catch (err) {
       console.error("Failed to fetch batch list", err);
     }
-  }, [activeBatchId]);
+  }, [activeBatchId, getAdminHeaders]);
 
   useEffect(() => {
     fetchBatchList();
@@ -119,7 +124,9 @@ export default function BatchGeneratorPage() {
   // Poll current active batch detail
   const fetchBatchDetail = useCallback(async (batchId: string) => {
     try {
-      const res = await fetch(`/api/admin/batch/${batchId}`);
+      const res = await fetch(`/api/admin/batch/${batchId}`, {
+        headers: { ...getAdminHeaders() },
+      });
       if (res.ok) {
         const data = await res.json();
         setCurrentBatch(data.batch);
@@ -128,7 +135,7 @@ export default function BatchGeneratorPage() {
     } catch (err) {
       console.error("Failed to fetch batch detail", err);
     }
-  }, []);
+  }, [getAdminHeaders]);
 
   useEffect(() => {
     if (!activeBatchId) return;
@@ -166,7 +173,7 @@ export default function BatchGeneratorPage() {
     try {
       const res = await fetch("/api/admin/batch/start", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAdminHeaders() },
         body: JSON.stringify({
           url: url.trim(),
           provider,
@@ -198,7 +205,10 @@ export default function BatchGeneratorPage() {
   const handleCancelBatch = async () => {
     if (!activeBatchId || !confirm("정말 이 배치 작업을 중단하시겠습니까?")) return;
     try {
-      await fetch(`/api/admin/batch/${activeBatchId}/cancel`, { method: "POST" });
+      await fetch(`/api/admin/batch/${activeBatchId}/cancel`, {
+        method: "POST",
+        headers: { ...getAdminHeaders() },
+      });
       fetchBatchDetail(activeBatchId);
       fetchBatchList();
     } catch (err) {
@@ -213,7 +223,7 @@ export default function BatchGeneratorPage() {
     try {
       const res = await fetch(`/api/admin/batch/${activeBatchId}/sync`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAdminHeaders() },
         body: JSON.stringify({
           remote_url: remoteUrl || undefined,
           sync_key: syncKey || undefined

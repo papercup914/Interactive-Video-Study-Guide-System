@@ -354,7 +354,17 @@ export function useAdminHealth(options?: UseAdminHealthOptions): UseAdminHealthR
         searchQuery,
       });
 
-      const response = await fetch(`/api/admin/health?${params.toString()}`);
+      const adminSecret =
+        typeof window !== "undefined"
+          ? localStorage.getItem("admin_secret_key") || ""
+          : "";
+      const headers: Record<string, string> = adminSecret
+        ? { "X-Admin-Secret": adminSecret }
+        : {};
+
+      const response = await fetch(`/api/admin/health?${params.toString()}`, {
+        headers,
+      });
 
       if (response.ok) {
         const json = await response.json();
@@ -365,26 +375,34 @@ export function useAdminHealth(options?: UseAdminHealthOptions): UseAdminHealthR
         }
       }
 
-      // Fallback to dynamic mock generator when API is not present or non-200
       if (isMountedRef.current) {
-        const mockResult = generateMockHealthData({
-          timeRange,
-          category,
-          level,
-          searchQuery,
-        });
-        setData(mockResult);
+        if (process.env.NODE_ENV === "development") {
+          const mockResult = generateMockHealthData({
+            timeRange,
+            category,
+            level,
+            searchQuery,
+          });
+          setData(mockResult);
+        } else {
+          setError(
+            new Error(
+              `관리자 시스템 헬스 API 조회에 실패했습니다 (HTTP ${response.status}).`
+            )
+          );
+        }
       }
     } catch (err: unknown) {
       if (isMountedRef.current) {
-        // Fallback gracefully on fetch failure
-        const fallbackData = generateMockHealthData({
-          timeRange,
-          category,
-          level,
-          searchQuery,
-        });
-        setData(fallbackData);
+        if (process.env.NODE_ENV === "development") {
+          const fallbackData = generateMockHealthData({
+            timeRange,
+            category,
+            level,
+            searchQuery,
+          });
+          setData(fallbackData);
+        }
         setError(err instanceof Error ? err : new Error('Failed to fetch admin health data'));
       }
     } finally {

@@ -52,12 +52,24 @@ def _is_quota_bypassed() -> bool:
 
 
 def _resolve_quota_bucket(request: Request, user_id: Optional[str]) -> str:
-    """로그인 사용자는 user_id, 비로그인 사용자는 클라이언트 IP 단위로 쿼터 버킷을 분리합니다 (P1-11)."""
+    """N1: X-Forwarded-For 위조 방지를 위해 request.client.host만 사용합니다."""
     if user_id:
         return user_id
-    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    client_ip = forwarded or (request.client.host if request.client else "unknown")
+    client_ip = request.client.host if request.client else "unknown"
     return f"anon:{client_ip}"
+
+
+def _is_valid_byok_key(key: str) -> bool:
+    """N1: 임의 단문('x' 등)으로 쿼터를 우회하는 것을 차단하기 위한 최소 API 키 형식 검증."""
+    if not key:
+        return False
+    cleaned = key.strip()
+    if len(cleaned) < 20 or any(ch.isspace() for ch in cleaned):
+        return False
+    known_prefixes = ("sk-", "gsk_", "AIza", "nvapi-", "csk-", "xai-", "hf_")
+    if cleaned.startswith(known_prefixes):
+        return True
+    return len(cleaned) >= 24 and all(ch.isalnum() or ch in "-_." for ch in cleaned)
 
 
 @router.post("/start")
@@ -73,7 +85,7 @@ async def start_guide_generation(
     force_refresh: str = Form("false"),
     custom_api_key: str = Form(""),
     custom_base_url: str = Form(""),
-    current_user: Optional[dict] = Depends(get_optional_user)
+    current_user: dict = Depends(get_current_user)
 ):
     user_id = current_user.get("id") if current_user else None
 
@@ -92,10 +104,15 @@ async def start_guide_generation(
             raise HTTPException(status_code=400, detail=str(ve))
     
     # [일일 쿼터 제한]
-    # 1. 사용자가 직접 API 키(BYOK)를 입력한 경우
+    # 1. 사용자가 유효한 형식의 개인 API 키(BYOK)를 입력한 경우
     # 2. 명시적 로컬 개발 환경(APP_ENV=development 또는 DISABLE_QUOTA=true)인 경우에만 면제
     is_local_dev = _is_quota_bypassed()
-    has_byok = bool(cleaned_custom_key)
+    has_byok = _is_valid_byok_key(cleaned_custom_key)
+    if cleaned_custom_key and not has_byok:
+        raise HTTPException(
+            status_code=400,
+            detail="유효하지 않은 API 키 형식입니다. 올바른 개인 API 키를 입력해 주세요."
+        )
     if not has_byok and not is_local_dev:
         quota_target = _resolve_quota_bucket(request, user_id)
         allowed, used_count, max_limit = await asyncio.to_thread(check_and_increment_quota, quota_target, 3)

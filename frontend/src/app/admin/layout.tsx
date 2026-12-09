@@ -49,20 +49,6 @@ export default function AdminLayout({
   const [errorMsg, setErrorMsg] = useState<string>("");
   const [isVerifying, setIsVerifying] = useState<boolean>(false);
 
-  // 로컬스토리지에서 기존 키 확인
-  useEffect(() => {
-    try {
-      const savedKey = localStorage.getItem("admin_secret_key");
-      if (savedKey && savedKey.trim()) {
-        verifySecretOnServer(savedKey.trim(), false);
-      } else {
-        setLoading(false);
-      }
-    } catch (e) {
-      setLoading(false);
-    }
-  }, []);
-
   const verifySecretOnServer = async (keyToVerify: string, isManual: boolean) => {
     setIsVerifying(true);
     setErrorMsg("");
@@ -100,6 +86,20 @@ export default function AdminLayout({
       setLoading(false);
     }
   };
+
+  // 로컬스토리지에서 기존 키 확인
+  useEffect(() => {
+    try {
+      const savedKey = localStorage.getItem("admin_secret_key");
+      if (savedKey && savedKey.trim()) {
+        verifySecretOnServer(savedKey.trim(), false);
+      } else {
+        setLoading(false);
+      }
+    } catch (e) {
+      setLoading(false);
+    }
+  }, []);
 
   const handleLogin = (e: React.FormEvent) => {
     e.preventDefault();
