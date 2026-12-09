@@ -288,8 +288,8 @@ from backend.services.job_manager import (
     cancel_batch_job,
     upsert_study_guide_from_sync
 )
-from backend.services.tasks import celery_batch_pregenerate_task
 from backend.services.sync_service import sync_batch_to_remote_server
+from backend.services.worker_queue import guide_worker_queue
 
 class BatchStartRequest(BaseModel):
     url: str
@@ -493,30 +493,10 @@ def get_admin_overview(
     except Exception as e:
         db_status = f"error: {str(e)}"
 
-    # 2. Redis 핑
-    redis_status = "error"
-    try:
-        import redis
-        redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-        r = redis.from_url(redis_url, socket_timeout=2)
-        if r.ping():
-            redis_status = "connected"
-    except Exception as e:
-        redis_status = f"disconnected ({type(e).__name__})"
-
-    # 3. Celery 핑
-    celery_status = "idle"
-    try:
-        from backend.celery_app import celery_app
-        inspector = celery_app.control.inspect(timeout=1.5)
-        active_workers = inspector.ping()
-        if active_workers:
-            worker_count = len(active_workers)
-            celery_status = f"active ({worker_count} worker{'s' if worker_count > 1 else ''})"
-        else:
-            celery_status = "offline"
-    except Exception:
-        celery_status = "offline"
+    # 2. 단일 인프로세스 워커 큐 상태 (P2-08: Redis/Celery 제거)
+    q_status = guide_worker_queue.get_status()
+    redis_status = "not_used (single_worker_queue)"
+    celery_status = f"active (db_async_worker: {q_status['running_count']}/{q_status['max_concurrent']} running)"
 
     return {
         "status": "success",
@@ -524,7 +504,8 @@ def get_admin_overview(
         "infrastructure": {
             "database": db_status,
             "redis": redis_status,
-            "celery": celery_status
+            "celery": celery_status,
+            "worker_queue": q_status,
         },
         "stats": stats
     }

@@ -10,8 +10,10 @@ from backend.prompts.chapter_guide import build_chapter_system_prompt
 from backend.services.llm.clients import (
     get_gemini_client,
     get_openai_client,
+    get_async_openai_client,
     is_gemini_provider,
     safe_gemini_generate_content,
+    async_safe_gemini_generate_content,
     _should_retry_error,
     _llm_executor
 )
@@ -245,56 +247,56 @@ async def async_generate_chapter_content(
             f"- 절대로 XML 태그나 JSON으로 바로 시작하지 마십시오. 반드시 마크다운 대제목(## {section_title})과 핵심 문제 제기 본문부터 시작하십시오!"
         )
     
-    loop = asyncio.get_event_loop()
-    
     base_system_prompt = system_prompt
     base_user_instruction = user_instruction
     current_system_prompt = base_system_prompt
     current_user_instruction = base_user_instruction
-    
-    @retry(retry=retry_if_exception(_should_retry_error), stop=stop_after_attempt(2), wait=wait_exponential(multiplier=1.5, min=2, max=5))
-    def _call_gemini_with_retry():
+
+    async def _call_gemini_async():
         client = get_gemini_client(custom_api_key=custom_api_key)
         model_id = settings.selected_gemini_version or "gemini-3.5-flash-lite"
         if chunked_context.startswith("GEMINI_FILE_URI::"):
             file_name = chunked_context.split("::")[1]
             try:
-                cache_name = get_or_create_document_cache(file_name, model_id)
+                cache_name = await asyncio.to_thread(get_or_create_document_cache, file_name, model_id)
                 from google.genai import types
-                response = safe_gemini_generate_content(
+                response = await async_safe_gemini_generate_content(
                     client=client,
                     model=model_id,
                     contents=[f"{current_system_prompt}\n\n{current_user_instruction}"],
-                    config=types.GenerateContentConfig(
-                        cached_content=cache_name
-                    )
+                    config=types.GenerateContentConfig(cached_content=cache_name),
+                    max_retries=2,
+                    timeout=45.0,
                 )
                 return response.text
             except Exception as cache_e:
                 print(f"[Gemini Cache] Failed to use explicit cache: {cache_e}. Falling back to normal upload.")
                 try:
-                    uploaded_file = client.files.get(name=file_name)
+                    uploaded_file = await asyncio.to_thread(client.files.get, name=file_name)
                 except Exception as file_get_err:
                     print(f"[Gemini Cache] 원격 파일({file_name}) 재조회 실패: {file_get_err}")
                     raise RuntimeError(f"Gemini 원격 파일({file_name})이 만료되었거나 삭제되었습니다. 문서를 다시 업로드해주세요.")
                 contents_payload = [uploaded_file, f"{current_system_prompt}\n\n{current_user_instruction}"]
-                response = safe_gemini_generate_content(
+                response = await async_safe_gemini_generate_content(
                     client=client,
                     model=model_id,
-                    contents=contents_payload
+                    contents=contents_payload,
+                    max_retries=2,
+                    timeout=45.0,
                 )
                 return response.text
         else:
             contents_payload = [chunked_context, f"{current_system_prompt}\n\n{current_user_instruction}"]
-            response = safe_gemini_generate_content(
+            response = await async_safe_gemini_generate_content(
                 client=client,
                 model=model_id,
-                contents=contents_payload
+                contents=contents_payload,
+                max_retries=2,
+                timeout=45.0,
             )
             return response.text
 
-    @retry(retry=retry_if_exception(_should_retry_error), stop=stop_after_attempt(1))
-    def _call_openai_with_retry(target_provider="OpenAI (GPT-4o)"):
+    async def _call_openai_async(target_provider="OpenAI (GPT-4o)"):
         target_model = target_provider or "OpenAI (GPT-4o)"
         p_lower = str(target_provider).lower()
         if "groq" in p_lower:
@@ -307,46 +309,42 @@ async def async_generate_chapter_content(
             target_model = "gpt-4o"
         elif target_provider == "cerebras/gpt-oss-120b":
             target_model = "gpt-oss-120b"
-        elif "nemotron" in p_lower:
+        elif "nemotron" in p_lower or "nvidia" in p_lower:
             target_model = "nvidia/nemotron-3.5-lightning:free"
-        elif "nvidia" in p_lower:
-            target_model = "nvidia/nemotron-3.5-lightning:free"
-            
-        client = get_openai_client(target_provider, custom_api_key=custom_api_key, custom_base_url=custom_base_url, timeout=25.0)
+
+        client = get_async_openai_client(target_provider, custom_api_key=custom_api_key, custom_base_url=custom_base_url, timeout=30.0)
         candidate_models = [target_model]
-        # OpenRouter 무료 고성능 모델들을 항상 백업 폴백으로 대기
         for fallback_m in (
             "google/gemma-4-26b-a4b-it:free",
-            "nex-agi/nex-n2.5-pro:free",
-            "nex-agi/nex-n2.5-mini:free",
             "nvidia/nemotron-3.5-lightning:free",
-            "google/gemma-4-31b-it:free"
         ):
             if fallback_m not in candidate_models:
                 candidate_models.append(fallback_m)
-            
+
         last_error = None
         for cur_model in candidate_models:
             clean_m = cur_model.replace("openrouter/", "") if "/" in cur_model and cur_model.startswith("openrouter/") else cur_model
-            # 모델 슬러그에 따라 OpenRouter 엔드포인트 자동 격리 라우팅 (타 엔드포인트 base_url 간섭 원천 차단)
             if ":free" in cur_model or "openrouter" in cur_model:
-                cur_client = get_openai_client("openrouter", custom_api_key=custom_api_key, custom_base_url=None, timeout=35.0)
+                cur_client = get_async_openai_client("openrouter", custom_api_key=custom_api_key, custom_base_url=None, timeout=35.0)
             else:
                 cur_client = client
-                
+
             try:
-                response = cur_client.chat.completions.create(
-                    model=clean_m,
-                    messages=[
-                        {"role": "system", "content": current_system_prompt},
-                        {"role": "user", "content": current_user_instruction}
-                    ]
+                response = await asyncio.wait_for(
+                    cur_client.chat.completions.create(
+                        model=clean_m,
+                        messages=[
+                            {"role": "system", "content": current_system_prompt},
+                            {"role": "user", "content": current_user_instruction},
+                        ],
+                    ),
+                    timeout=40.0,
                 )
                 if response and response.choices and len(response.choices) > 0:
                     text_out = response.choices[0].message.content or ""
                     if text_out.strip():
                         return text_out
-                print(f"[Warning] Chapter generation failed on {clean_m}: Empty or malformed completion response from {clean_m}. Trying fallback model if available...")
+                print(f"[Warning] Chapter generation failed on {clean_m}: Empty completion response.")
             except Exception as e:
                 last_error = e
                 print(f"[Warning] Chapter generation failed on {clean_m}: {e}. Trying fallback model if available...")
@@ -446,38 +444,39 @@ async def async_generate_chapter_content(
             f"</quiz>"
         )
 
-    def _call_api():
+    async def _call_api_async():
         if is_gemini_provider(provider):
             try:
-                return _call_gemini_with_retry()
+                return await _call_gemini_async()
             except Exception as e:
-                print(f"[Harness Fallback] Gemini failed after retries: {e}. Switching to Fallback model (OpenAI).")
+                print(f"[Harness Fallback] Gemini failed: {e}. Switching to Fallback model (OpenAI).")
                 try:
-                    return _call_openai_with_retry(provider or "OpenAI (GPT-4o)")
+                    return await _call_openai_async(provider or "OpenAI (GPT-4o)")
                 except Exception as e2:
                     print(f"[Harness Error] Both Gemini and OpenAI chapter generation failed: {e2}. Triggering Heuristic Fallback.")
                     return _build_heuristic_chapter()
         else:
             try:
-                return _call_openai_with_retry(provider)
+                return await _call_openai_async(provider)
             except Exception as e:
-                print(f"[Harness Fallback] OpenAI failed after retries: {e}. Switching to Fallback model (Gemini).")
+                print(f"[Harness Fallback] OpenAI failed: {e}. Switching to Fallback model (Gemini).")
                 try:
-                    return _call_gemini_with_retry()
+                    return await _call_gemini_async()
                 except Exception as e2:
                     print(f"[Harness Error] Both OpenAI and Gemini chapter generation failed: {e2}. Triggering Heuristic Fallback.")
                     return _build_heuristic_chapter()
 
     try:
-        result = await asyncio.wait_for(loop.run_in_executor(_llm_executor, _call_api), timeout=60.0)
+        # P1-09: 완전 비동기 코루틴 실행 (타임아웃 시 스레드 풀 점유 없이 실제 취소)
+        result = await asyncio.wait_for(_call_api_async(), timeout=55.0)
     except Exception as wait_err:
         print(f"[LLM Wait Exception/Timeout] Chapter '{section_title}' timed out or failed ({wait_err}). Generating robust heuristic chapter...")
         result = _build_heuristic_chapter()
 
     result = sanitize_chapter_narrative(result, section_title)
     
-    # 검증 및 자동 재시도 루프 (최대 3회)
-    max_validation_attempts = 3
+    # P1-09: 단일 검증 재시도 루프 (최대 2회)
+    max_validation_attempts = 2
     for attempt in range(max_validation_attempts):
         if used_heuristic:
             break
@@ -517,7 +516,7 @@ async def async_generate_chapter_content(
             current_system_prompt = escalation + base_system_prompt
             current_user_instruction = escalation + base_user_instruction
             try:
-                raw_retry = await asyncio.wait_for(loop.run_in_executor(_llm_executor, _call_api), timeout=120.0)
+                raw_retry = await asyncio.wait_for(_call_api_async(), timeout=60.0)
                 result = sanitize_chapter_narrative(raw_retry, section_title)
             except Exception as retry_err:
                 print(f"[Narrative Retry Error] Retry attempt {attempt+1} failed: {retry_err}")

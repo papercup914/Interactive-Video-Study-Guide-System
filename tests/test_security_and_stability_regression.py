@@ -250,11 +250,13 @@ def test_p0_04_byok_custom_base_url_blocks_server_key_leak_and_ssrf(client):
 
 
 def test_p0_06_docker_compose_redis_not_exposed():
-    """P0-06: docker-compose.yml에서 Redis 6379 외부 포트 제거 및 requirepass 적용 확인"""
+    """P0-06 & P2-08: docker-compose.yml에서 Redis/Celery 제거 및 단일 fastapi 서비스 구성 확인"""
     project_root = Path(__file__).resolve().parent.parent
     compose_text = (project_root / "docker-compose.yml").read_text(encoding="utf-8")
     assert '"6379:6379"' not in compose_text
-    assert "--requirepass" in compose_text
+    assert "celery_worker:" not in compose_text
+    assert "redis:" not in compose_text
+    assert "fastapi:" in compose_text
 
 
 def test_p1_01_tasks_exception_marks_job_failed():
@@ -598,5 +600,85 @@ def test_p2_01_p2_02_p2_05_upload_filter_status_sanitization_and_dead_file(clien
     # P2-05: 죽은 파일 backend/services/llm.py 미존재 확인
     project_root = Path(__file__).resolve().parent.parent
     assert not (project_root / "backend" / "services" / "llm.py").exists()
+
+
+def test_p1_09_async_gemini_timeout_and_async_openai_guard():
+    """P1-09: 비동기 Gemini SDK 타임아웃 즉시 취소 및 AsyncOpenAI 보안 가드 검증"""
+    from backend.services.llm.clients import (
+        async_safe_gemini_generate_content,
+        get_async_openai_client,
+    )
+
+    class _SlowAioModels:
+        async def generate_content(self, **kwargs):
+            await asyncio.sleep(5.0)
+
+    class _SlowAioClient:
+        aio = type("Aio", (), {"models": _SlowAioModels()})()
+
+    t0 = time.monotonic()
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(
+            async_safe_gemini_generate_content(
+                client=_SlowAioClient(),
+                model="gemini-3.5-flash-lite",
+                contents="test",
+                max_retries=1,
+                timeout=0.05,
+            )
+        )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0, f"비동기 타임아웃 취소가 지연됨: {elapsed:.2f}s"
+
+    # get_async_openai_client도 P0-04 보안 가드를 동일하게 적용
+    with pytest.raises(ValueError):
+        get_async_openai_client("groq", custom_api_key=None, custom_base_url="https://attacker.invalid/v1")
+
+
+def test_p2_08_single_worker_queue_concurrency_and_cancel():
+    """P2-08: DB 기반 단일 비동기 워커 큐의 동시성 제한 및 실제 태스크 취소 검증"""
+    from backend.services.worker_queue import GuideWorkerQueue
+
+    async def _run_scenario():
+        q = GuideWorkerQueue(max_concurrent=1)
+        active = 0
+        max_seen = 0
+        completed = []
+
+        async def _fake_pipeline(job_id, req, fps):
+            nonlocal active, max_seen
+            active += 1
+            max_seen = max(max_seen, active)
+            try:
+                await asyncio.sleep(0.08)
+                completed.append(job_id)
+            finally:
+                active -= 1
+
+        j1 = f"job_q1_{uuid.uuid4().hex[:8]}"
+        j2 = f"job_q2_{uuid.uuid4().hex[:8]}"
+        j3 = f"job_q3_{uuid.uuid4().hex[:8]}"
+        create_job(j1, user_id="u1", url="https://example.com/1")
+        create_job(j2, user_id="u1", url="https://example.com/2")
+        create_job(j3, user_id="u1", url="https://example.com/3")
+
+        try:
+            with patch("backend.services.tasks.async_generate_guide", side_effect=_fake_pipeline):
+                assert q.enqueue(j1, {"url": "https://example.com/1"}) == "db_async_worker"
+                assert q.enqueue(j2, {"url": "https://example.com/2"}) == "db_async_worker"
+                assert q.enqueue(j3, {"url": "https://example.com/3"}) == "db_async_worker"
+                assert q.cancel(j3) is True
+                await asyncio.sleep(0.35)
+                assert max_seen == 1
+                assert j1 in completed and j2 in completed
+                assert j3 not in completed
+        finally:
+            await q.shutdown()
+            delete_job(j1)
+            delete_job(j2)
+            delete_job(j3)
+
+    asyncio.run(_run_scenario())
+
 
 

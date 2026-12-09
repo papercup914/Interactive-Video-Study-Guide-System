@@ -1,28 +1,9 @@
 # ==============================================================================
 # Docker Compose for AWS EC2 Deployment (Interactive Video Study Guide Backend)
+# P2-08: DB 기반 단일 인프로세스 비동기 워커 큐로 단순화 (Redis·Celery 제거)
 # ==============================================================================
 
 services:
-  # ----------------------------------------------------------------------------
-  # 1. Redis Message Broker & Cache
-  # ----------------------------------------------------------------------------
-  redis:
-    image: redis:7-alpine
-    container_name: studyguide-redis
-    restart: unless-stopped
-    # P0-06: 외부 호스트 포트(6379) 바인딩 제거 — 내부 Docker 네트워크 통신 및 비밀번호 인증 강제
-    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-change_this_redis_password}"]
-    volumes:
-      - redis_data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-change_this_redis_password}", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  # ----------------------------------------------------------------------------
-  # 2. FastAPI Backend API Server
-  # ----------------------------------------------------------------------------
   fastapi:
     build:
       context: .
@@ -35,49 +16,12 @@ services:
     env_file:
       - backend/.env
     environment:
-      - REDIS_URL=redis://:${REDIS_PASSWORD:-change_this_redis_password}@redis:6379/0
-      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:-change_this_redis_password}@redis:6379/0
-      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:-change_this_redis_password}@redis:6379/0
       - SELECTED_GEMINI_VERSION=gemini-3.5-flash-lite
       - APP_ENV=production
+      - MAX_CONCURRENT_GUIDE_JOBS=2
     volumes:
       - ./backend/.env:/app/backend/.env
       - ./backend/data:/app/backend/data
       - ./backend/tmp:/app/backend/tmp
       - ./data:/app/data
-    depends_on:
-      redis:
-        condition: service_healthy
     command: ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
-
-  # ----------------------------------------------------------------------------
-  # 3. Celery Async Task Worker
-  # ----------------------------------------------------------------------------
-  celery_worker:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
-    image: studyguide-backend:latest
-    container_name: studyguide-celery
-    restart: unless-stopped
-    env_file:
-      - backend/.env
-    environment:
-      - REDIS_URL=redis://:${REDIS_PASSWORD:-change_this_redis_password}@redis:6379/0
-      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:-change_this_redis_password}@redis:6379/0
-      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:-change_this_redis_password}@redis:6379/0
-      - SELECTED_GEMINI_VERSION=gemini-3.5-flash-lite
-      - APP_ENV=production
-    volumes:
-      - ./backend/.env:/app/backend/.env
-      - ./backend/data:/app/backend/data
-      - ./backend/tmp:/app/backend/tmp
-      - ./data:/app/data
-    depends_on:
-      redis:
-        condition: service_healthy
-    # Using single concurrency for EC2 Free Tier memory safety
-    command: ["celery", "-A", "backend.celery_app", "worker", "--loglevel=info", "--concurrency=1"]
-
-volumes:
-  redis_data:

@@ -21,74 +21,16 @@ from backend.services.llm.clients import validate_custom_base_url
 from backend.services.video import extract_video_id
 from backend.config import settings
 
-# Import Celery task and async pipeline runner
-import threading
-from backend.services.tasks import celery_generate_guide_task, async_generate_guide
-
-def _run_guide_task_in_local_thread(job_id: str, request_data: dict, file_paths: list = None):
-    """로컬 개발 환경 또는 Celery Worker 미가동 시 안전하게 백그라운드 데몬 스레드에서 가이드를 생성합니다."""
-    try:
-        print(f"[Local Guide Runner] Starting async_generate_guide for job {job_id}...")
-        asyncio.run(async_generate_guide(job_id, request_data, file_paths))
-        print(f"[Local Guide Runner] Finished async_generate_guide for job {job_id}.")
-    except Exception as e:
-        print(f"[Local Guide Runner Error] Job {job_id} failed in thread: {e}")
-        traceback.print_exc()
-        try:
-            fail_job(job_id, f"로컬 워커 스레드 에러: {str(e)}")
-        except Exception as inner_e:
-            print(f"[Local Guide Runner Error] Failed to update job status: {inner_e}")
-
-_CELERY_WORKER_CACHE = {"online": False, "checked_at": 0.0}
-_CELERY_WORKER_CACHE_TTL_SEC = 10.0
-
-
-def _probe_celery_worker_sync() -> bool:
-    """Celery 워커 생존 여부를 확인합니다 (동기 함수, to_thread에서 호출)."""
-    now = time.monotonic()
-    if now - _CELERY_WORKER_CACHE["checked_at"] < _CELERY_WORKER_CACHE_TTL_SEC:
-        return bool(_CELERY_WORKER_CACHE["online"])
-
-    online = False
-    try:
-        from backend.celery_app import celery_app
-        inspect_obj = celery_app.control.inspect(timeout=0.8)
-        active_workers = inspect_obj.active() if inspect_obj else None
-        online = bool(active_workers)
-    except Exception:
-        online = False
-
-    _CELERY_WORKER_CACHE["online"] = online
-    _CELERY_WORKER_CACHE["checked_at"] = now
-    return online
+from backend.services.worker_queue import guide_worker_queue
 
 
 async def dispatch_guide_job(job_id: str, request_data: dict, file_paths: list = None) -> str:
     """
-    가이드 생성 작업을 Celery(온라인 시) 또는 로컬 데몬 스레드(오프라인/폴백 시)로 안전하게 디스패치합니다.
-    P1-05: Celery inspect 네트워크 호출을 캐시 + to_thread로 비동기화하여 이벤트 루프 블로킹을 방지합니다.
+    P2-08: Celery/Redis Dual Dispatch를 제거하고 DB 기반 단일 비동기 워커 큐로 통합 실행합니다.
     """
-    use_celery = os.getenv("USE_CELERY", "true").lower() == "true"
-    if use_celery:
-        try:
-            worker_online = await asyncio.to_thread(_probe_celery_worker_sync)
-            if worker_online:
-                await asyncio.to_thread(celery_generate_guide_task.delay, job_id, request_data, file_paths)
-                print(f"[Dispatch] Job {job_id} queued to Celery worker.")
-                return "celery"
-        except Exception as celery_err:
-            _CELERY_WORKER_CACHE["online"] = False
-            _CELERY_WORKER_CACHE["checked_at"] = time.monotonic()
-            print(f"[Dispatch] Celery dispatch failed ({celery_err}). Falling back to local thread.")
-
-    worker_thread = threading.Thread(
-        target=_run_guide_task_in_local_thread,
-        args=(job_id, request_data, file_paths),
-        daemon=True,
-    )
-    worker_thread.start()
-    print(f"[Dispatch] Job {job_id} started in local background thread.")
-    return "local_thread"
+    mode = guide_worker_queue.enqueue(job_id, request_data, file_paths)
+    print(f"[Dispatch] Job {job_id} enqueued to {mode}.")
+    return mode
 
 
 router = APIRouter()
@@ -404,6 +346,7 @@ async def cancel_guide_job(job_id: str, current_user: dict = Depends(get_current
     job = get_job(job_id)
     if not job or job.get("user_id") != current_user.get("id"):
         raise HTTPException(status_code=404, detail="Job not found")
+    guide_worker_queue.cancel(job_id)
     cancel_job(job_id)
     return {"status": "success", "message": "Job cancelled successfully"}
 

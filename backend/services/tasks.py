@@ -4,7 +4,6 @@ import time
 import traceback
 import uuid
 import re
-from backend.celery_app import celery_app
 
 def extract_chapters_from_scraped_text(text: str) -> list | None:
     """스크랩된 텍스트(Jina Reader 등)에서 유튜브 타임스탬프 챕터를 파싱하여 반환합니다."""
@@ -534,26 +533,6 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                         os.remove(fp)
                 except Exception as rm_err:
                     print(f"[Cleanup Warning] Failed to remove temp file {fp}: {rm_err}")
-
-
-@celery_app.task(bind=True)
-def celery_generate_guide_task(self, job_id: str, request_data: dict, file_paths: list = None):
-    # Run the async logic in a synchronous Celery task
-    try:
-        asyncio.run(async_generate_guide(job_id, request_data, file_paths))
-    except Exception as e:
-        from backend.services.job_manager import fail_job
-        error_msg = f"Celery task failed: {str(e)}\n{traceback.format_exc()}"
-        try:
-            fail_job(job_id, error_msg)
-        except Exception as fail_err:
-            print(f"[CRITICAL] Celery fail_job fallback error for {job_id}: {fail_err}")
-        raise
-
-@celery_app.task(bind=True)
-def celery_batch_pregenerate_task(self, batch_id: str):
-    from backend.services.batch_generator import run_batch_pregeneration_pipeline
-    asyncio.run(run_batch_pregeneration_pipeline(batch_id))
 
 
 

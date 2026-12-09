@@ -1,3 +1,5 @@
+import asyncio
+import inspect
 import ipaddress
 import os
 import socket
@@ -88,6 +90,80 @@ def safe_gemini_generate_content(client, model: str, contents: Any, config: Any 
                 else:
                     raise e
                     
+    if last_err:
+        raise last_err
+
+
+async def async_safe_gemini_generate_content(
+    client,
+    model: str,
+    contents: Any,
+    config: Any = None,
+    max_retries: int = 2,
+    timeout: float = 45.0,
+):
+    """
+    P1-09: Google GenAI 비동기 SDK(client.aio) 기반 호출 래퍼.
+    - time.sleep 대신 asyncio.sleep을 사용하고, 각 호출에 asyncio.wait_for 타임아웃을 걸어
+      취소/타임아웃 시 스레드 풀을 점유하는 좀비 스레드가 발생하지 않습니다.
+    """
+    target_model = model or settings.selected_gemini_version or "gemini-3.5-flash-lite"
+    candidate_models = [target_model] + [m for m in FALLBACK_GEMINI_MODELS if m != target_model]
+
+    last_err = None
+    for current_model in candidate_models:
+        for attempt in range(1, max_retries + 1):
+            try:
+                aio_models = getattr(getattr(client, "aio", None), "models", None)
+                aio_fn = getattr(aio_models, "generate_content", None)
+                if inspect.iscoroutinefunction(aio_fn):
+                    call = (
+                        aio_fn(model=current_model, contents=contents, config=config)
+                        if config is not None
+                        else aio_fn(model=current_model, contents=contents)
+                    )
+                    return await asyncio.wait_for(call, timeout=timeout)
+                # 테스트용 동기 Mock client 폴백
+                return await asyncio.wait_for(
+                    asyncio.to_thread(
+                        client.models.generate_content,
+                        model=current_model,
+                        contents=contents,
+                        **({"config": config} if config is not None else {}),
+                    ),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError as te:
+                last_err = te
+                print(f"[Async Gemini Timeout] Model '{current_model}' timed out after {timeout}s -> Switching to next model.")
+                break
+            except Exception as e:
+                err_str = str(e)
+                err_str_lower = err_str.lower()
+                last_err = e
+                is_quota = "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "quota" in err_str_lower
+                is_unavailable = "503" in err_str or "404" in err_str or "not_found" in err_str_lower or "unavailable" in err_str_lower
+                is_timeout = "timeout" in err_str_lower or "timed out" in err_str_lower
+
+                if is_timeout:
+                    break
+
+                if is_quota or is_unavailable:
+                    is_daily_quota = (
+                        "generaterequestsperday" in err_str_lower
+                        or "free_tier_requests" in err_str_lower
+                        or is_unavailable
+                    )
+                    if is_daily_quota:
+                        break
+                    if attempt < max_retries:
+                        delay = min(10.0, 2.0 * attempt)
+                        await asyncio.sleep(delay)
+                    else:
+                        break
+                else:
+                    raise e
+
     if last_err:
         raise last_err
 
@@ -245,3 +321,24 @@ def get_openai_client(
         return openai.Client(api_key=api_key, base_url=base_url, timeout=timeout)
     except ImportError:
         raise ImportError("openai 패키지가 설치되지 않았습니다. pip install openai 를 실행하세요.")
+
+
+def get_async_openai_client(
+    provider: str = None,
+    custom_api_key: Optional[str] = None,
+    custom_base_url: Optional[str] = None,
+    timeout: float = 45.0,
+):
+    """P1-09: 비동기 OpenAI 호환 클라이언트(AsyncOpenAI)를 생성합니다 (P0-04 보안 검증 동일 적용)."""
+    sync_client = get_openai_client(
+        provider=provider,
+        custom_api_key=custom_api_key,
+        custom_base_url=custom_base_url,
+        timeout=timeout,
+    )
+    import openai
+    return openai.AsyncOpenAI(
+        api_key=sync_client.api_key,
+        base_url=str(sync_client.base_url),
+        timeout=timeout,
+    )

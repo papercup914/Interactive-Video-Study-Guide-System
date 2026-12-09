@@ -5,9 +5,11 @@ LLM 클라이언트, 캐시, 검증, 오디오, 아웃라인, 챕터 생성, 프
 
 from backend.services.llm.clients import (
     safe_gemini_generate_content,
+    async_safe_gemini_generate_content,
     get_gemini_client,
     is_gemini_provider,
     get_openai_client,
+    get_async_openai_client,
     FALLBACK_GEMINI_MODELS,
     _should_retry_error,
     _MAX_LLM_WORKERS,
@@ -51,9 +53,11 @@ from backend.services.llm.profiling import (
 
 __all__ = [
     "safe_gemini_generate_content",
+    "async_safe_gemini_generate_content",
     "get_gemini_client",
     "is_gemini_provider",
     "get_openai_client",
+    "get_async_openai_client",
     "FALLBACK_GEMINI_MODELS",
     "_should_retry_error",
     "_MAX_LLM_WORKERS",

@@ -4,7 +4,7 @@ import unittest
 import tempfile
 import shutil
 import asyncio
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, AsyncMock
 
 # Add project root to sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -304,7 +304,7 @@ class TestCacheAutoInvalidation(unittest.TestCase):
 
 
 class TestChapterGenerationPipeline(unittest.IsolatedAsyncioTestCase):
-    @patch("backend.services.llm.chapter.safe_gemini_generate_content")
+    @patch("backend.services.llm.chapter.async_safe_gemini_generate_content", new_callable=AsyncMock)
     @patch("backend.services.llm.chapter.get_gemini_client")
     @patch("backend.services.llm.chapter._get_cache_dir")
     async def test_auto_retry_recovers_from_tag_only_output(self, mock_cache_dir, mock_get_client, mock_generate):
@@ -345,7 +345,7 @@ class TestChapterGenerationPipeline(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(temp_cache_dir, ignore_errors=True)
 
-    @patch("backend.services.llm.chapter.safe_gemini_generate_content")
+    @patch("backend.services.llm.chapter.async_safe_gemini_generate_content", new_callable=AsyncMock)
     @patch("backend.services.llm.chapter.get_gemini_client")
     @patch("backend.services.llm.chapter._get_cache_dir")
     async def test_auto_retry_recovers_from_code_fenced_json(self, mock_cache_dir, mock_get_client, mock_generate):
@@ -378,7 +378,7 @@ class TestChapterGenerationPipeline(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(temp_cache_dir, ignore_errors=True)
 
-    @patch("backend.services.llm.chapter.safe_gemini_generate_content")
+    @patch("backend.services.llm.chapter.async_safe_gemini_generate_content", new_callable=AsyncMock)
     @patch("backend.services.llm.chapter.get_gemini_client")
     @patch("backend.services.llm.chapter._get_cache_dir")
     async def test_multi_chapter_karpathy_simulation(self, mock_cache_dir, mock_get_client, mock_generate):
@@ -426,7 +426,7 @@ class TestChapterGenerationPipeline(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(temp_cache_dir, ignore_errors=True)
 
-    @patch("backend.services.llm.chapter.safe_gemini_generate_content")
+    @patch("backend.services.llm.chapter.async_safe_gemini_generate_content", new_callable=AsyncMock)
     @patch("backend.services.llm.chapter.get_gemini_client")
     @patch("backend.services.llm.chapter._get_cache_dir")
     async def test_detailed_preset_invalidates_short_summary_cache(self, mock_cache_dir, mock_get_client, mock_generate):
@@ -480,7 +480,7 @@ class TestChapterGenerationPipeline(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(temp_cache_dir, ignore_errors=True)
 
-    @patch("backend.services.llm.chapter.safe_gemini_generate_content")
+    @patch("backend.services.llm.chapter.async_safe_gemini_generate_content", new_callable=AsyncMock)
     @patch("backend.services.llm.chapter.get_gemini_client")
     @patch("backend.services.llm.chapter._get_cache_dir")
     async def test_persistent_tag_only_output_fallback_synthesis(self, mock_cache_dir, mock_get_client, mock_generate):
@@ -514,7 +514,7 @@ class TestChapterGenerationPipeline(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(temp_cache_dir, ignore_errors=True)
 
-    @patch("backend.services.llm.chapter.safe_gemini_generate_content")
+    @patch("backend.services.llm.chapter.async_safe_gemini_generate_content", new_callable=AsyncMock)
     @patch("backend.services.llm.chapter.get_gemini_client")
     @patch("backend.services.llm.chapter._get_cache_dir")
     async def test_multilingual_transcript_prompt_directive(self, mock_cache_dir, mock_get_client, mock_generate):

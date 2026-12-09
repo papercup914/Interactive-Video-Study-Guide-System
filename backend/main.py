@@ -85,6 +85,12 @@ async def startup_event():
         _startup_tasks.add(task)
         task.add_done_callback(_startup_tasks.discard)
 
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    from backend.services.worker_queue import guide_worker_queue
+    await guide_worker_queue.shutdown()
+
 from backend.routers import guide, discussion, admin
 
 app.include_router(guide.router, prefix="/api/guide", tags=["guide"])
