@@ -493,18 +493,14 @@ def get_admin_overview(
     except Exception as e:
         db_status = f"error: {str(e)}"
 
-    # 2. 단일 인프로세스 워커 큐 상태 (P2-08: Redis/Celery 제거)
+    # 2. 단일 인프로세스 비동기 워커 큐 상태 (P2-08 / F-8: Redis/Celery 잔재 제거)
     q_status = guide_worker_queue.get_status()
-    redis_status = "not_used (single_worker_queue)"
-    celery_status = f"active (db_async_worker: {q_status['running_count']}/{q_status['max_concurrent']} running)"
 
     return {
         "status": "success",
         "timestamp": now.isoformat(),
         "infrastructure": {
             "database": db_status,
-            "redis": redis_status,
-            "celery": celery_status,
             "worker_queue": q_status,
         },
         "stats": stats

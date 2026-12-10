@@ -5,23 +5,28 @@ from backend.services.llm.validators import validate_chapter_narrative
 
 _gemini_cache_map = {}
 
-def get_or_create_document_cache(file_name: str, model_id: str) -> str | None:
+def get_or_create_document_cache(
+    file_name: str,
+    model_id: str,
+    custom_api_key: Optional[str] = None,
+) -> str | None:
     """
     Creates an explicit Context Cache for a large uploaded file.
     This reduces input token costs by 75%+ for subsequent queries.
     """
-    if file_name in _gemini_cache_map:
-        if _gemini_cache_map[file_name] is None:
+    cache_key = (file_name, bool(custom_api_key))
+    if cache_key in _gemini_cache_map:
+        if _gemini_cache_map[cache_key] is None:
             raise ValueError("이전 시도에서 Context Cache 생성이 지원되지 않음(토큰 수 미달 등)")
-        return _gemini_cache_map[file_name]
+        return _gemini_cache_map[cache_key]
         
     try:
-        client = get_gemini_client()
+        client = get_gemini_client(custom_api_key=custom_api_key)
         try:
             uploaded_file = client.files.get(name=file_name)
         except Exception as file_err:
             print(f"[Gemini Cache] 원격 파일 '{file_name}' 조회 실패(만료 또는 미존재): {file_err}")
-            _gemini_cache_map[file_name] = None
+            _gemini_cache_map[cache_key] = None
             raise FileNotFoundError(f"업로드된 원격 파일({file_name})이 만료되었거나 존재하지 않습니다.")
         
         from google.genai import types
@@ -33,11 +38,11 @@ def get_or_create_document_cache(file_name: str, model_id: str) -> str | None:
                 display_name=f"cache_{file_name}"
             )
         )
-        _gemini_cache_map[file_name] = cache.name
+        _gemini_cache_map[cache_key] = cache.name
         print(f"[Gemini Cache] Explicit Context Cache created: {cache.name}")
         return cache.name
     except Exception as e:
-        _gemini_cache_map[file_name] = None
+        _gemini_cache_map[cache_key] = None
         raise e
 
 def _get_cache_dir() -> str:

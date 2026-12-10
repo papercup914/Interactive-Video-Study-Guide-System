@@ -43,7 +43,13 @@ def _split_audio_if_needed(audio_path: str, max_size_mb: int = 20) -> List[str]:
         
     return chunk_paths
 
-def process_audio(audio_path: str, provider: str, url_hash: Optional[str] = None) -> str:
+def process_audio(
+    audio_path: str,
+    provider: str,
+    url_hash: Optional[str] = None,
+    custom_api_key: Optional[str] = None,
+    custom_base_url: Optional[str] = None,
+) -> str:
     """
     선택된 Provider에 맞게 오디오를 처리하여 텍스트 대본(Transcript)을 반환합니다.
     로컬 캐시가 있으면 API를 호출하지 않고 반환합니다.
@@ -67,10 +73,19 @@ def process_audio(audio_path: str, provider: str, url_hash: Optional[str] = None
     transcript = ""
     whisper_done = False
 
-    openai_key = settings.openai_api_key or os.getenv("OPENAI_API_KEY")
+    has_byok = bool(custom_api_key and str(custom_api_key).strip())
+    openai_key = (
+        custom_api_key.strip()
+        if has_byok
+        else (settings.openai_api_key or os.getenv("OPENAI_API_KEY"))
+    )
     if openai_key and openai_key != "여기에_OPENAI_API_키를_입력하세요" and not is_gemini_provider(provider):
         try:
-            client = get_openai_client("OpenAI (GPT-4o)")
+            client = get_openai_client(
+                "OpenAI (GPT-4o)",
+                custom_api_key=custom_api_key,
+                custom_base_url=custom_base_url,
+            )
             chunk_paths = _split_audio_if_needed(audio_path, max_size_mb=20)
             temp_transcript = ""
             
@@ -93,11 +108,16 @@ def process_audio(audio_path: str, provider: str, url_hash: Optional[str] = None
                 transcript = temp_transcript.strip()
                 whisper_done = True
         except Exception as e:
+            if has_byok:
+                # B-1: BYOK 요청 시 Whisper 실패해도 서버 Gemini 키로 폴백 금지
+                raise Exception(f"개인 API 키(BYOK) 오디오 변환에 실패했습니다: {e}")
             print(f"[Warning] OpenAI Whisper 변환 실패 ({e}). Gemini 멀티모달 오디오 변환으로 자동 Fallback합니다.")
 
     if not whisper_done:
+        if has_byok and custom_base_url:
+            raise Exception("사용자 지정 엔드포인트(BYOK)에서는 서버 Gemini 오디오 변환 폴백이 허용되지 않습니다.")
         try:
-            client = get_gemini_client()
+            client = get_gemini_client(custom_api_key=custom_api_key)
             uploaded_file = client.files.upload(file=audio_path)
             
             while uploaded_file.state.name == "PROCESSING":

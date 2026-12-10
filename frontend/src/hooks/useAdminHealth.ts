@@ -21,7 +21,7 @@ export interface UseAdminHealthOptions {
 }
 
 export interface UseAdminHealthResult {
-  data: AdminHealthData;
+  data: AdminHealthData | null;
   loading: boolean;
   error: Error | null;
   refresh: () => void;
@@ -319,13 +319,15 @@ export function useAdminHealth(options?: UseAdminHealthOptions): UseAdminHealthR
   const [level, setLevel] = useState<LogLevel | 'ALL'>(options?.level || 'ALL');
   const [searchQuery, setSearchQuery] = useState<string>(options?.searchQuery || '');
 
-  const [data, setData] = useState<AdminHealthData>(() =>
-    generateMockHealthData({
-      timeRange: options?.timeRange || '24h',
-      category: options?.category || 'ALL',
-      level: options?.level || 'ALL',
-      searchQuery: options?.searchQuery || '',
-    })
+  const [data, setData] = useState<AdminHealthData | null>(() =>
+    process.env.NODE_ENV === 'development'
+      ? generateMockHealthData({
+          timeRange: options?.timeRange || '24h',
+          category: options?.category || 'ALL',
+          level: options?.level || 'ALL',
+          searchQuery: options?.searchQuery || '',
+        })
+      : null
   );
 
   const [loading, setLoading] = useState<boolean>(false);
@@ -385,6 +387,7 @@ export function useAdminHealth(options?: UseAdminHealthOptions): UseAdminHealthR
           });
           setData(mockResult);
         } else {
+          setData(null);
           setError(
             new Error(
               `관리자 시스템 헬스 API 조회에 실패했습니다 (HTTP ${response.status}).`
@@ -402,6 +405,8 @@ export function useAdminHealth(options?: UseAdminHealthOptions): UseAdminHealthR
             searchQuery,
           });
           setData(fallbackData);
+        } else {
+          setData(null);
         }
         setError(err instanceof Error ? err : new Error('Failed to fetch admin health data'));
       }

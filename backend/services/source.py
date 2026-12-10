@@ -1,5 +1,6 @@
 import time
 import os
+from typing import Optional
 import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
@@ -109,7 +110,7 @@ def extract_text_with_pymupdf4llm(file_path: str) -> str:
     """
     return extract_text_from_pdf(file_path)
 
-def upload_pdf_to_gemini(file_path: str):
+def upload_pdf_to_gemini(file_path: str, custom_api_key: Optional[str] = None):
     """
     Upload PDF to Gemini Files API and poll until ACTIVE (Option C).
     Returns a special string with the file name.
@@ -119,7 +120,7 @@ def upload_pdf_to_gemini(file_path: str):
     
     try:
         print(f"Uploading {file_path} to Gemini (Option C)...")
-        client = get_gemini_client()
+        client = get_gemini_client(custom_api_key=custom_api_key)
         uploaded_file = client.files.upload(file=file_path)
         
         # ACTIVE 상태가 될 때까지 폴링 대기

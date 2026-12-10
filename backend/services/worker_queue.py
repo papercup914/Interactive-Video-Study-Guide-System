@@ -41,7 +41,8 @@ class GuideWorkerQueue:
         try:
             async with sem:
                 current = await asyncio.to_thread(get_job, job_id)
-                if current and current.get("status") == "cancelled":
+                # F-4: 대기 중 취소/실패/완료된 작업은 세마포어 획득 후 실행하지 않고 즉시 건너뜀
+                if current and current.get("status") in ("cancelled", "failed", "completed"):
                     return
                 await async_generate_guide(job_id, request_data, file_paths)
         except asyncio.CancelledError:
@@ -103,9 +104,9 @@ class GuideWorkerQueue:
             return True
         return False
 
-    async def recover_pending_jobs(self, limit: int = 20) -> int:
-        """N3: 서버 기동 시 DB에 남아 있는 pending Job을 워커 큐로 자동 재인입합니다."""
-        from backend.services.job_manager import fail_job, list_pending_jobs
+    async def recover_pending_jobs(self, limit: int = 100) -> int:
+        """N3 / F-4·F-5: 서버 기동 시 DB에 남아 있는 pending Job을 워커 큐로 자동 재인입합니다."""
+        from backend.services.job_manager import fail_job, list_pending_jobs, update_job_status
 
         pending_jobs = await asyncio.to_thread(list_pending_jobs, limit)
         recovered = 0
@@ -142,6 +143,13 @@ class GuideWorkerQueue:
             if job.get("user_id") and not payload.get("user_id"):
                 payload["user_id"] = job.get("user_id")
 
+            # F-4: 다운타임이 길었던 pending 작업도 재인입 시 updated_at 하트비트를 갱신해 Reaper 오탐 방지
+            await asyncio.to_thread(
+                update_job_status,
+                job_id,
+                "pending",
+                "서버 재기동 후 대기열로 자동 재인입됨",
+            )
             self.enqueue(job_id, payload, None)
             recovered += 1
         return recovered

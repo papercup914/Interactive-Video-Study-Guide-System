@@ -32,10 +32,16 @@ import {
 } from "lucide-react";
 import { useAdminAuth } from "./layout";
 
+interface WorkerQueueStatus {
+  mode: string;
+  max_concurrent: number;
+  running_count: number;
+  running_job_ids?: string[];
+}
+
 interface InfrastructureStatus {
   database: string;
-  redis: string;
-  celery: string;
+  worker_queue?: WorkerQueueStatus;
 }
 
 interface OverviewStats {
@@ -89,8 +95,6 @@ export default function AdminHubPage() {
   // State: Overview & Infra
   const [infra, setInfra] = useState<InfrastructureStatus>({
     database: "checking...",
-    redis: "checking...",
-    celery: "checking..."
   });
   const [stats, setStats] = useState<OverviewStats>({
     total_jobs: 0,
@@ -376,7 +380,7 @@ export default function AdminHubPage() {
             </span>
           </div>
           <p className="text-xs sm:text-sm text-slate-400 mt-1">
-            실시간 Celery AI 파이프라인 제어, 사용자 쿼터 조정 및 데이터베이스 모니터링
+            실시간 DB 비동기 AI 파이프라인 제어, 사용자 쿼터 조정 및 데이터베이스 모니터링
           </p>
         </div>
 
@@ -432,52 +436,36 @@ export default function AdminHubPage() {
           <span className="text-[11px] text-slate-500 font-mono">Cloud DB</span>
         </div>
 
-        {/* Redis Message Broker */}
+        {/* Queue Mode (Single DB Async Queue) */}
         <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800/80 flex items-center justify-between">
           <div className="flex items-center space-x-3">
-            <div className="p-2.5 rounded-lg bg-rose-500/10 text-rose-400 border border-rose-500/20">
+            <div className="p-2.5 rounded-lg bg-indigo-500/10 text-indigo-400 border border-indigo-500/20">
               <Radio className="w-5 h-5" />
             </div>
             <div>
-              <p className="text-xs text-slate-400 font-medium">Redis Broker</p>
-              <h3 className="text-sm font-bold text-white capitalize flex items-center gap-1.5 mt-0.5">
-                {infra.redis === "connected" ? (
-                  <>
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                    정상 가동 중
-                  </>
-                ) : (
-                  <>
-                    <span className="w-2 h-2 rounded-full bg-rose-400" />
-                    {infra.redis}
-                  </>
-                )}
+              <p className="text-xs text-slate-400 font-medium">Queue Architecture</p>
+              <h3 className="text-sm font-bold text-white flex items-center gap-1.5 mt-0.5">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                {infra.worker_queue?.mode || "db_async_worker"}
               </h3>
             </div>
           </div>
-          <span className="text-[11px] text-slate-500 font-mono">Port 6379</span>
+          <span className="text-[11px] text-slate-500 font-mono">In-Process</span>
         </div>
 
-        {/* Celery AI Worker */}
+        {/* Async AI Worker Pool */}
         <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800/80 flex items-center justify-between">
           <div className="flex items-center space-x-3">
             <div className="p-2.5 rounded-lg bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
               <Cpu className="w-5 h-5" />
             </div>
             <div>
-              <p className="text-xs text-slate-400 font-medium">Celery Worker</p>
-              <h3 className="text-sm font-bold text-white capitalize flex items-center gap-1.5 mt-0.5">
-                {infra.celery.startsWith("active") ? (
-                  <>
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                    {infra.celery}
-                  </>
-                ) : (
-                  <>
-                    <span className="w-2 h-2 rounded-full bg-amber-400" />
-                    {infra.celery}
-                  </>
-                )}
+              <p className="text-xs text-slate-400 font-medium">Async AI Worker</p>
+              <h3 className="text-sm font-bold text-white flex items-center gap-1.5 mt-0.5">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                {infra.worker_queue
+                  ? `active (${infra.worker_queue.running_count}/${infra.worker_queue.max_concurrent} running)`
+                  : "checking..."}
               </h3>
             </div>
           </div>

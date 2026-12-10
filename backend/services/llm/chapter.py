@@ -93,6 +93,7 @@ async def async_generate_chapter_content(
     raw_title: Optional[str] = "",
     chapter_start_sec: Optional[float] = None,
     chapter_end_sec: Optional[float] = None,
+    source_text: Optional[str] = None,
 ) -> str:
     """
     전체 스크립트를 LLM에 전달하여 챕터 내용에 해당하는 부분을 스스로 찾아서 작성하도록 합니다. (정확도 우선)
@@ -272,7 +273,12 @@ async def async_generate_chapter_content(
         if chunked_context.startswith("GEMINI_FILE_URI::"):
             file_name = chunked_context.split("::")[1]
             try:
-                cache_name = await asyncio.to_thread(get_or_create_document_cache, file_name, model_id)
+                cache_name = await asyncio.to_thread(
+                    get_or_create_document_cache,
+                    file_name,
+                    model_id,
+                    custom_api_key=custom_api_key,
+                )
                 from google.genai import types
                 response = await async_safe_gemini_generate_content(
                     client=client,
@@ -515,15 +521,23 @@ async def async_generate_chapter_content(
                 min_chars=target_min_chars, 
                 min_narrative_chars=target_narrative_min
             )
-            # P1-06: 한국어 원문이 충분히 제공된 경우 원문 근거 중첩률(grounding) 검증 연결
+            # P1-06 / F-3: Gemini URI 경로에서도 별도 전달된 source_text를 포함해 한국어 원문 근거 검증 수행
+            grounding_source = (
+                source_text
+                if isinstance(source_text, str) and source_text.strip()
+                else (
+                    context_data
+                    if isinstance(context_data, str) and not context_data.startswith("GEMINI_FILE_URI::")
+                    else ""
+                )
+            )
             if (
                 is_valid
                 and min_grounding_score > 0
-                and isinstance(context_data, str)
-                and not context_data.startswith("GEMINI_FILE_URI::")
-                and len(re.findall(r'[가-힣]', context_data)) >= 100
+                and grounding_source
+                and len(re.findall(r'[가-힣]', grounding_source)) >= 100
             ):
-                grounding_score = measure_source_grounding(result, context_data)
+                grounding_score = measure_source_grounding(result, grounding_source)
                 if grounding_score < min_grounding_score:
                     is_valid = False
                     reason = (
@@ -627,6 +641,29 @@ async def async_generate_chapter_content(
             min_chars=target_min_chars, 
             min_narrative_chars=target_narrative_min
         )
+        # F-3: 최종 캐시 저장 직전에도 원문 근거 중첩률 재확인 — 미달 시 캐시 저장 금지 및 경고 마커 부착
+        final_grounding_source = (
+            source_text
+            if isinstance(source_text, str) and source_text.strip()
+            else (
+                context_data
+                if isinstance(context_data, str) and not context_data.startswith("GEMINI_FILE_URI::")
+                else ""
+            )
+        )
+        low_grounding = False
+        if (
+            is_valid
+            and min_grounding_score > 0
+            and final_grounding_source
+            and len(re.findall(r'[가-힣]', final_grounding_source)) >= 100
+        ):
+            final_g_score = measure_source_grounding(result, final_grounding_source)
+            if final_g_score < min_grounding_score:
+                low_grounding = True
+                is_valid = False
+                reason = f"원문 근거 중첩률 최종 미달 ({final_g_score:.3f} < {min_grounding_score:.3f})"
+
         if is_valid:
             try:
                 with open(cache_file, "w", encoding="utf-8") as f:
@@ -635,5 +672,7 @@ async def async_generate_chapter_content(
                 print(f"[Cache Write Error] Failed to write cache {cache_file}: {w_err}")
         else:
             print(f"[Cache Reject] Chapter '{section_title}' output not cached: {reason}")
+            if low_grounding:
+                return f"<!-- studyguide:low_grounding -->\n{result}"
         
     return result

@@ -1060,6 +1060,164 @@ def test_n12_n15_input_limits_rate_limit_and_pipeline_config_auth_order(client):
     assert res_unauth_put.status_code == 401
 
 
+def test_b1_byok_daily_cap_and_audio_pdf_cache_use_custom_key(client, monkeypatch, tmp_path):
+    """B-1 (F-1): BYOK 일일 상한 강제 및 audio/source/cache 3개 경로의 custom_api_key 전달·폴백 차단 검증"""
+    from backend.services.source import upload_pdf_to_gemini
+    from backend.services.llm.cache import get_or_create_document_cache
+    from backend.services.llm.audio import process_audio
+
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("DISABLE_QUOTA", "false")
+    monkeypatch.setenv("MAX_BYOK_DAILY_LIMIT", "2")
+
+    uid = f"user-b1-byok-{uuid.uuid4().hex[:6]}"
+    headers = {"Authorization": f"Bearer {_make_jwt(uid)}"}
+    valid_byok_key = "sk-byok-valid-test-key-1234567890"
+
+    with patch("backend.routers.guide.dispatch_guide_job", return_value="db_async_worker"):
+        r1 = client.post(
+            "/api/guide/start",
+            data={"url": "https://example.com/1", "provider": "Google Gemini", "custom_api_key": valid_byok_key},
+            headers=headers,
+        )
+        r2 = client.post(
+            "/api/guide/start",
+            data={"url": "https://example.com/2", "provider": "Google Gemini", "custom_api_key": valid_byok_key},
+            headers=headers,
+        )
+        r3 = client.post(
+            "/api/guide/start",
+            data={"url": "https://example.com/3", "provider": "Google Gemini", "custom_api_key": valid_byok_key},
+            headers=headers,
+        )
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r3.status_code == 429
+
+    # 3개 경로 custom_api_key 전달 검증
+    seen_keys = []
+
+    def _capture_gemini(custom_api_key=None):
+        seen_keys.append(custom_api_key)
+        raise RuntimeError("stop-after-capture")
+
+    with patch("backend.services.llm.get_gemini_client", side_effect=_capture_gemini):
+        with pytest.raises(Exception):
+            upload_pdf_to_gemini("dummy.pdf", custom_api_key="AIzaSyPdfCustomKey1234567890")
+    assert seen_keys[-1] == "AIzaSyPdfCustomKey1234567890"
+
+    with patch("backend.services.llm.cache.get_gemini_client", side_effect=_capture_gemini):
+        with pytest.raises(Exception):
+            get_or_create_document_cache(
+                f"files/{uuid.uuid4().hex[:8]}",
+                "gemini-3.5-flash-lite",
+                custom_api_key="AIzaSyCacheCustomKey1234567890",
+            )
+    assert seen_keys[-1] == "AIzaSyCacheCustomKey1234567890"
+
+    # process_audio: BYOK custom_base_url 실패 시 서버 Gemini로 폴백하지 않고 차단
+    fake_audio = tmp_path / f"b1_{uuid.uuid4().hex[:8]}.mp3"
+    fake_audio.write_bytes(b"ID3dummy")
+    with patch("backend.services.llm.audio.get_openai_client", side_effect=RuntimeError("whisper-boom")), \
+         patch("backend.services.llm.audio.get_gemini_client") as mock_gem:
+        with pytest.raises(Exception, match="BYOK"):
+            process_audio(
+                str(fake_audio),
+                "OpenAI (GPT-4o)",
+                url_hash=f"b1hash_{uuid.uuid4().hex[:8]}",
+                custom_api_key="sk-audio-byok-key-1234567890",
+                custom_base_url="https://api.openai.com/v1",
+            )
+        mock_gem.assert_not_called()
+
+
+def test_f3_low_grounding_not_cached_and_marked_low_grounding(tmp_path):
+    """F-3: 근거 검증 최종 미달 본문은 디스크 캐시에 저장되지 않고 low_grounding 마커를 반환해야 함"""
+    from backend.services.llm.chapter import async_generate_chapter_content
+
+    source_tx = (
+        "데이터베이스 트랜잭션의 격리 수준과 MVCC 다중 버전 동시성 제어 메커니즘은 "
+        "읽기 작업이 쓰기 잠금을 차단하지 않도록 스냅샷 격리를 제공합니다. "
+        "직렬화 가능 격리 수준에서는 팬텀 리드와 쓰기 스큐 현상을 방지하기 위해 "
+        "프리디케이트 락 또는 직렬화 그래프 검사를 수행합니다."
+    )
+    unrelated_body = "## 데이터베이스 격리\n\n" + (
+        "오늘 점심에는 김치찌개와 계란말이를 직접 요리해서 맛있게 먹었습니다. "
+        "신선한 채소와 두부를 썰어 넣고 약불에서 천천히 끓이면 깊은 맛이 우러납니다. " * 25
+    )
+
+    class _FakeResp:
+        text = unrelated_body
+
+    async def _fake_gemini(*args, **kwargs):
+        return _FakeResp()
+
+    with patch("backend.services.llm.chapter._get_cache_dir", return_value=str(tmp_path)), \
+         patch("backend.services.llm.chapter.get_gemini_client", return_value=object()), \
+         patch("backend.services.llm.chapter.get_or_create_document_cache", return_value="cachedContents/fake"), \
+         patch("backend.services.llm.chapter.async_safe_gemini_generate_content", side_effect=_fake_gemini):
+        out = asyncio.run(
+            async_generate_chapter_content(
+                section_title="데이터베이스 격리",
+                context_data="GEMINI_FILE_URI::files/fake_uri",
+                provider="Google Gemini",
+                chunk_index=0,
+                total_chunks=1,
+                length_preset="핵심 요약",
+                analogy_preset="비유 없음",
+                learner_profile="",
+                url_hash=f"f3_{uuid.uuid4().hex[:8]}",
+                force_refresh=True,
+                source_text=source_tx,
+            )
+        )
+
+    assert out.startswith("<!-- studyguide:low_grounding -->")
+    assert list(tmp_path.glob("*.txt")) == []
+
+
+def test_f4_worker_queue_skips_failed_job_after_semaphore_wait():
+    """F-4: 세마포어 대기 중 failed로 전환된 Job은 세마포어 획득 후 실행되지 않고 건너뛰어야 함"""
+    from backend.services.worker_queue import GuideWorkerQueue
+    from backend.services.job_manager import fail_job
+
+    async def _run_check():
+        q = GuideWorkerQueue(max_concurrent=1)
+        j1 = f"job_f4_1_{uuid.uuid4().hex[:8]}"
+        j2 = f"job_f4_2_{uuid.uuid4().hex[:8]}"
+        create_job(j1, user_id="u-f4", url="https://example.com/1")
+        create_job(j2, user_id="u-f4", url="https://example.com/2")
+        executed = []
+        j1_started = asyncio.Event()
+        release_j1 = asyncio.Event()
+
+        async def _fake_pipeline(job_id, req, fps):
+            executed.append(job_id)
+            if job_id == j1:
+                j1_started.set()
+                await release_j1.wait()
+
+        try:
+            with patch("backend.services.tasks.async_generate_guide", side_effect=_fake_pipeline):
+                q.enqueue(j1, {"url": "https://example.com/1"})
+                await asyncio.wait_for(j1_started.wait(), timeout=2.0)
+                q.enqueue(j2, {"url": "https://example.com/2"})
+                await asyncio.sleep(0.03)
+                # j2가 세마포어 대기 중인 상태에서 Reaper에 의해 failed 처리됨
+                fail_job(j2, "reaped while waiting")
+                release_j1.set()
+                await asyncio.sleep(0.1)
+            assert j1 in executed
+            assert j2 not in executed
+        finally:
+            await q.shutdown()
+            delete_job(j1)
+            delete_job(j2)
+
+    asyncio.run(_run_check())
+
+
+
 
 
 

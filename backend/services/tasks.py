@@ -151,10 +151,10 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                     make_progress_payload(1, 4, "문서 및 텍스트 추출", pct, f"[{i+1}/{len(file_paths)}] {current_title} 텍스트 추출 중..."),
                 )
                 
-                if pdf_parsing_method == "option_c":
+                if pdf_parsing_method == "option_c" and not custom_base_url:
                     provider = "Google Gemini"
                     from backend.services.source import upload_pdf_to_gemini
-                    text = await loop.run_in_executor(None, upload_pdf_to_gemini, path)
+                    text = await asyncio.to_thread(upload_pdf_to_gemini, path, custom_api_key=custom_api_key)
                 elif pdf_parsing_method == "option_b":
                     from backend.services.source import extract_text_with_pymupdf4llm
                     text = await loop.run_in_executor(None, extract_text_with_pymupdf4llm, path)
@@ -234,7 +234,13 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                         "transcribing",
                         make_progress_payload(1, 4, "자막 및 음성 추출", 22, "오디오 텍스트 변환(Whisper/Gemini) 중..."),
                     )
-                    transcript = await loop.run_in_executor(None, process_audio, audio_path, provider)
+                    transcript = await asyncio.to_thread(
+                        process_audio,
+                        audio_path,
+                        provider,
+                        custom_api_key=custom_api_key,
+                        custom_base_url=custom_base_url,
+                    )
                     url_hash = os.path.splitext(os.path.basename(audio_path))[0]
                 except Exception as audio_err:
                     print(f"[Tasks] YouTube audio download failed/blocked: {audio_err}. Falling back to Jina Reader...")
@@ -483,6 +489,7 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                     raw_title=translated_title,
                     chapter_start_sec=ch_start_sec,
                     chapter_end_sec=ch_end_sec,
+                    source_text=transcript,
                 )
                 if content and content.strip():
                     document[section_title] = content
@@ -518,6 +525,7 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
         
         chapter_metadata = {}
         fallback_marker = "<!-- studyguide:fallback -->"
+        low_grounding_marker = "<!-- studyguide:low_grounding -->"
         for i, res in enumerate(results):
             section_title = sections[i]
             raw_content = str(document.get(section_title, "")) if section_title in document else ""
@@ -526,6 +534,12 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                 chapter_metadata[section_title] = {
                     "status": "fallback",
                     "reason": "AI 챕터 생성에 실패하여 기본 템플릿이 사용되었습니다.",
+                }
+            elif raw_content.startswith(low_grounding_marker):
+                document[section_title] = raw_content[len(low_grounding_marker):].lstrip("\n")
+                chapter_metadata[section_title] = {
+                    "status": "fallback",
+                    "reason": "생성된 본문의 원문 근거 일치도가 낮아 내용 검토 또는 재생성이 권장됩니다.",
                 }
             elif isinstance(res, Exception) or section_title not in document or not raw_content.strip():
                 print(f"Warning: Section {i+1} failed completely despite retries: {res if isinstance(res, Exception) else 'missing content'}. Applying Heuristic Safe Fallback.")

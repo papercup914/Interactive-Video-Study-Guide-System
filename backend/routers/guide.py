@@ -99,7 +99,8 @@ async def start_guide_generation(
         )
     if cleaned_custom_url:
         try:
-            cleaned_custom_url = validate_custom_base_url(cleaned_custom_url)
+            # F-6: 동기 DNS 조회(getaddrinfo)가 FastAPI 이벤트 루프를 막지 않도록 오프로드
+            cleaned_custom_url = await asyncio.to_thread(validate_custom_base_url, cleaned_custom_url)
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
     
@@ -161,15 +162,28 @@ async def start_guide_generation(
             _cleanup_uploaded_files(file_paths)
             raise
 
-    if not has_byok and not is_local_dev:
+    if not is_local_dev:
         quota_target = _resolve_quota_bucket(request, user_id)
-        allowed, used_count, max_limit = await asyncio.to_thread(check_and_increment_quota, quota_target, 3)
-        if not allowed:
-            _cleanup_uploaded_files(file_paths)
-            raise HTTPException(
-                status_code=429,
-                detail=f"오늘 무료 생성 한도({max_limit}회)를 모두 소진하셨습니다. 내일 다시 시도하시거나 커스텀 API 키를 입력해 주세요."
+        if has_byok:
+            # B-1: BYOK 요청에도 일일 상한(기본 30회)을 두어 가짜 키 기반 무제한 서버 부하/오디오 다운로드 방지
+            byok_limit = max(1, int(os.getenv("MAX_BYOK_DAILY_LIMIT", "30")))
+            allowed, used_count, max_limit = await asyncio.to_thread(
+                check_and_increment_quota, f"byok:{quota_target}", byok_limit
             )
+            if not allowed:
+                _cleanup_uploaded_files(file_paths)
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"오늘 개인 API 키(BYOK) 일일 생성 한도({max_limit}회)에 도달했습니다. 내일 다시 시도해 주세요."
+                )
+        else:
+            allowed, used_count, max_limit = await asyncio.to_thread(check_and_increment_quota, quota_target, 3)
+            if not allowed:
+                _cleanup_uploaded_files(file_paths)
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"오늘 무료 생성 한도({max_limit}회)를 모두 소진하셨습니다. 내일 다시 시도하시거나 커스텀 API 키를 입력해 주세요."
+                )
 
     request_data = {
         "url": url,

@@ -2,7 +2,7 @@
 
 import React from 'react';
 import Link from 'next/link';
-import { Activity, RefreshCw, Clock, ShieldCheck } from 'lucide-react';
+import { Activity, RefreshCw, Clock, ShieldCheck, AlertTriangle } from 'lucide-react';
 
 import { useAdminHealth } from '@/hooks/useAdminHealth';
 import { HealthStatCards } from '@/components/admin/HealthStatCards';
@@ -14,6 +14,7 @@ export default function AdminHealthPage() {
   const {
     data,
     loading,
+    error,
     refresh,
     timeRange,
     setTimeRange,
@@ -93,6 +94,35 @@ export default function AdminHealthPage() {
           </button>
         </div>
       </header>
+
+      {/* B-2: API 조회 실패 시 운영 환경에서 가짜 목업 대신 명시적 오류 배너 노출 */}
+      {error && (
+        <div
+          role="alert"
+          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-rose-500/40 bg-rose-950/50 px-5 py-4 text-rose-200"
+        >
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+            <div>
+              <p className="text-sm font-bold text-rose-100">시스템 헬스 데이터를 불러오지 못했습니다</p>
+              <p className="text-xs text-rose-300 mt-0.5">{error.message}</p>
+            </div>
+          </div>
+          <button
+            onClick={refresh}
+            disabled={loading}
+            className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold transition-all self-start sm:self-auto disabled:opacity-50"
+          >
+            다시 시도
+          </button>
+        </div>
+      )}
+
+      {!data && loading && !error && (
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-8 text-center text-sm text-slate-400">
+          실시간 시스템 헬스 지표를 불러오는 중입니다...
+        </div>
+      )}
 
       {/* 1. Summary Health Stat Cards */}
       <section>

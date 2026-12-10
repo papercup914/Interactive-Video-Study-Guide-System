@@ -69,7 +69,16 @@ async def startup_event():
         except Exception as e:
             print(f"[Startup Warning] Failed background cache integrity check: {e}")
 
-    async def _bg_stale_job_reaper():
+    async def _bg_recover_then_reaper():
+        # F-4: 기동 시 pending 복구를 먼저 완료한 뒤 Reaper 루프를 시작해 경합 방지
+        try:
+            from backend.services.worker_queue import guide_worker_queue
+            recovered = await guide_worker_queue.recover_pending_jobs()
+            if recovered > 0:
+                print(f"[Startup Recovery] Re-enqueued {recovered} pending job(s) from database.")
+        except Exception as e:
+            print(f"[Startup Recovery Warning] {e}")
+
         from backend.services.job_manager import reap_stale_jobs
         while True:
             try:
@@ -80,16 +89,7 @@ async def startup_event():
                 print(f"[Job Reaper Warning] {e}")
             await asyncio.sleep(300)
 
-    async def _bg_recover_pending_jobs():
-        try:
-            from backend.services.worker_queue import guide_worker_queue
-            recovered = await guide_worker_queue.recover_pending_jobs()
-            if recovered > 0:
-                print(f"[Startup Recovery] Re-enqueued {recovered} pending job(s) from database.")
-        except Exception as e:
-            print(f"[Startup Recovery Warning] {e}")
-
-    for coro in (_bg_cache_cleanup(), _bg_recover_pending_jobs(), _bg_stale_job_reaper()):
+    for coro in (_bg_cache_cleanup(), _bg_recover_then_reaper()):
         task = asyncio.create_task(coro)
         _startup_tasks.add(task)
         task.add_done_callback(_startup_tasks.discard)
