@@ -23,6 +23,7 @@ import { RSVPModal } from "./components/RSVPModal";
 export default function GuideViewer({ params }: { params: Promise<{ jobId: string }> }) {
   const router = useRouter();
   const [document, setDocument] = useState<Record<string, string> | null>(null);
+  const [chapterMetadata, setChapterMetadata] = useState<Record<string, { status?: string; reason?: string }>>({});
   const [notes, setNotes] = useState<Note[]>([]);
   const [title, setTitle] = useState("AI 맞춤형 학습 가이드");
   const [url, setUrl] = useState("");
@@ -239,6 +240,9 @@ export default function GuideViewer({ params }: { params: Promise<{ jobId: strin
         try {
           const data = JSON.parse(cached);
           setDocument(data.document);
+          if (data.chapter_metadata && typeof data.chapter_metadata === "object") {
+            setChapterMetadata(data.chapter_metadata);
+          }
           setNotes(data.notes || []);
           setTitle(data.title || "AI 맞춤형 학습 가이드");
           setUrl(data.url || "");
@@ -259,6 +263,9 @@ export default function GuideViewer({ params }: { params: Promise<{ jobId: strin
         const data = await res.json();
         
         setDocument(data.document);
+        if (data.chapter_metadata && typeof data.chapter_metadata === "object") {
+          setChapterMetadata(data.chapter_metadata);
+        }
         setNotes(data.notes || []);
         setTitle(data.title || "AI 맞춤형 학습 가이드");
         setUrl(data.url || "");
@@ -824,6 +831,7 @@ export default function GuideViewer({ params }: { params: Promise<{ jobId: strin
                         jobId={jobId}
                         openRSVP={handleOpenRSVP}
                         isInteractiveMode={isInteractiveMode}
+                        chapterMeta={chapterMetadata[section]}
                       />
                     </div>
                   </div>

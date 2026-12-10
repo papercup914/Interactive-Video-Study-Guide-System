@@ -808,5 +808,190 @@ def test_n2_async_generate_guide_does_not_block_event_loop():
     asyncio.run(_run_check())
 
 
+def test_n3_worker_queue_shutdown_restores_pending_and_recovers_on_startup():
+    """N3: 서버 shutdown 시 일반 작업은 pending 복원(BYOK는 failed), 기동 시 pending 재인입 검증"""
+    from backend.services.worker_queue import GuideWorkerQueue
+    from backend.services.job_manager import get_job
+
+    async def _run_check():
+        jid_normal = f"job_n3_norm_{uuid.uuid4().hex[:8]}"
+        jid_byok = f"job_n3_byok_{uuid.uuid4().hex[:8]}"
+        req_normal = {"url": "https://example.com/n3-normal", "provider": "Google Gemini", "user_id": "u-n3"}
+        req_byok = {
+            "url": "https://example.com/n3-byok",
+            "provider": "Google Gemini",
+            "custom_api_key": "AIzaSyN3TestKey1234567890",
+            "user_id": "u-n3",
+        }
+        create_job(jid_normal, user_id="u-n3", url=req_normal["url"], request_payload=req_normal)
+        create_job(jid_byok, user_id="u-n3", url=req_byok["url"], request_payload=req_byok)
+
+        started = asyncio.Event()
+        recovered_ids = []
+
+        async def _blocking_pipeline(job_id, req, fps):
+            started.set()
+            await asyncio.sleep(10)
+
+        async def _fast_recovery_pipeline(job_id, req, fps):
+            recovered_ids.append(job_id)
+
+        q1 = GuideWorkerQueue(max_concurrent=2)
+        q2 = GuideWorkerQueue(max_concurrent=2)
+        try:
+            with patch("backend.services.tasks.async_generate_guide", side_effect=_blocking_pipeline):
+                q1.enqueue(jid_normal, req_normal)
+                q1.enqueue(jid_byok, req_byok)
+                await asyncio.wait_for(started.wait(), timeout=2.0)
+                await asyncio.sleep(0.05)
+                await q1.shutdown()
+
+            job_norm_after = get_job(jid_normal)
+            job_byok_after = get_job(jid_byok)
+            assert job_norm_after is not None and job_norm_after["status"] == "pending"
+            assert job_byok_after is not None and job_byok_after["status"] == "failed"
+
+            with patch("backend.services.tasks.async_generate_guide", side_effect=_fast_recovery_pipeline):
+                count = await q2.recover_pending_jobs(limit=50)
+                assert count >= 1
+                await asyncio.sleep(0.1)
+                assert jid_normal in recovered_ids
+                assert jid_byok not in recovered_ids
+        finally:
+            await q1.shutdown()
+            await q2.shutdown()
+            delete_job(jid_normal)
+            delete_job(jid_byok)
+
+    asyncio.run(_run_check())
+
+
+def test_n6_pipeline_config_guardrails_and_p1_06_grounding_applied():
+    """N6 & P1-06: guardrails 프리셋 임계치 실연결 및 한국어 원문 근거 중첩률 검증 재시도 확인"""
+    from backend.services.llm.chapter import async_generate_chapter_content
+
+    korean_source = (
+        "트랜스포머 아키텍처의 셀프 어텐션 메커니즘은 쿼리 벡터와 키 벡터의 내적을 차원의 제곱근으로 나눈 뒤 "
+        "소프트맥스 정규화를 거쳐 밸류 벡터와 가중합을 계산합니다. 이 구조는 순환 신경망의 순차 연산 병목을 해소하고 "
+        "긴 시퀀스의 장거리 의존성을 병렬로 학습할 수 있게 해 줍니다. 멀티헤드 어텐션은 서로 다른 표현 부분 공간에서 "
+        "문맥 정보를 동시에 포착하여 번역과 요약 성능을 크게 향상시킵니다."
+    )
+    # 1200자 수준이지만 원문과 무관한 본문 -> N6(2200자 상향) 및 P1-06(grounding) 모두 재시도 유도
+    short_unrelated = "## 테스트 챕터\n\n" + (
+        "오늘 아침에는 공원을 산책하며 계절의 변화를 느꼈습니다. 커피 향기가 은은하게 퍼졌고 구름이 천천히 흘러갔습니다. " * 18
+    )
+    # 2300자 이상 + 원문 용어 포함 본문
+    long_grounded = "## 테스트 챕터\n\n" + (
+        "트랜스포머 아키텍처의 셀프 어텐션 메커니즘은 쿼리 벡터와 키 벡터의 내적을 차원의 제곱근으로 나누고 "
+        "소프트맥스 정규화를 통해 밸류 벡터의 가중합을 계산합니다. 멀티헤드 어텐션은 장거리 의존성을 병렬 학습합니다. " * 22
+    )
+
+    call_count = 0
+
+    class _FakeResp:
+        def __init__(self, text):
+            self.text = text
+
+    async def _fake_gemini(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return _FakeResp(short_unrelated if call_count == 1 else long_grounded)
+
+    custom_cfg = {
+        "guardrails": {
+            "min_total_chars_summary": 2200,
+            "min_narrative_chars_summary": 1800,
+            "min_source_grounding_score": 0.05,
+        }
+    }
+
+    with patch("backend.services.pipeline_config.get_pipeline_config", return_value=custom_cfg), \
+         patch("backend.services.llm.chapter.get_gemini_client", return_value=object()), \
+         patch("backend.services.llm.chapter.async_safe_gemini_generate_content", side_effect=_fake_gemini):
+        out = asyncio.run(
+            async_generate_chapter_content(
+                section_title="테스트 챕터",
+                context_data=korean_source,
+                provider="Google Gemini",
+                chunk_index=0,
+                total_chunks=1,
+                length_preset="핵심 요약",
+                analogy_preset="비유 없음",
+                learner_profile="",
+                url_hash=f"n6_{uuid.uuid4().hex[:8]}",
+                force_refresh=True,
+            )
+        )
+
+    assert call_count == 2, f"guardrails 임계치(2200자) 미달 시 재시도가 발생해야 함 (call_count={call_count})"
+    assert "셀프 어텐션" in out
+
+
+def test_n7_n8_n9_check_auth_legacy_presets_blocked_and_upload_order(client):
+    """N7(/check 소유자 격리), N8(레거시 NULL 가이드 차단), N9(업로드 오류 시 쿼터·Job 미생성) 검증"""
+    from backend.data.database import SessionLocal
+    from backend.data.models import Job, UserUsage
+
+    uid_a = f"user-n7-a-{uuid.uuid4().hex[:6]}"
+    uid_b = f"user-n7-b-{uuid.uuid4().hex[:6]}"
+    headers_a = {"Authorization": f"Bearer {_make_jwt(uid_a)}"}
+    headers_b = {"Authorization": f"Bearer {_make_jwt(uid_b)}"}
+
+    vid_url = "https://www.youtube.com/watch?v=n7check1234"
+    gid_a = f"guide_n7_a_{uuid.uuid4().hex[:8]}"
+    gid_legacy = f"guide_n8_leg_{uuid.uuid4().hex[:8]}"
+
+    save_study_guide(
+        job_id=gid_a,
+        url=vid_url,
+        title="User A Video",
+        document={"Ch1": "Body"},
+        user_id=uid_a,
+    )
+    save_study_guide(
+        job_id=gid_legacy,
+        url="https://www.youtube.com/watch?v=n8legacy123",
+        title="Legacy NULL Video",
+        document={"Ch1": "Body"},
+        user_id=None,
+    )
+    try:
+        # N7: 무인증 /check -> 401
+        assert client.get(f"/api/guide/check?url={vid_url}").status_code == 401
+        # N7: 타 사용자 B -> exists=False
+        res_b = client.get(f"/api/guide/check?url={vid_url}", headers=headers_b)
+        assert res_b.status_code == 200 and res_b.json()["exists"] is False
+        # N7: 소유자 A -> exists=True + 본인 job_id
+        res_a = client.get(f"/api/guide/check?url={vid_url}", headers=headers_a)
+        assert res_a.status_code == 200 and res_a.json() == {"exists": True, "job_id": gid_a}
+
+        # N8: 레거시 NULL 가이드 -> 무인증 401, 인증 사용자도 404
+        assert client.get(f"/api/guide/presets?job_id={gid_legacy}").status_code == 401
+        assert client.get(f"/api/guide/presets?job_id={gid_legacy}", headers=headers_a).status_code == 404
+
+        # N9: 잘못된 확장자 업로드 시 400 반환 + 쿼터 미차감 + Job 미생성
+        with SessionLocal() as db:
+            jobs_before = db.query(Job).filter(Job.user_id == uid_b).count()
+            usage_before = db.query(UserUsage).filter(UserUsage.user_id == uid_b).count()
+
+        res_bad = client.post(
+            "/api/guide/start",
+            data={"url": "", "provider": "Google Gemini"},
+            files={"files": ("bad.exe", b"MZ1234", "application/octet-stream")},
+            headers=headers_b,
+        )
+        assert res_bad.status_code == 400
+
+        with SessionLocal() as db:
+            jobs_after = db.query(Job).filter(Job.user_id == uid_b).count()
+            usage_after = db.query(UserUsage).filter(UserUsage.user_id == uid_b).count()
+        assert jobs_after == jobs_before
+        assert usage_after == usage_before
+    finally:
+        delete_study_guide(gid_a)
+        delete_study_guide(gid_legacy)
+
+
+
 
 

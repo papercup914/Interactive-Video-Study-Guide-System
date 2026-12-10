@@ -154,11 +154,13 @@ def create_job(
 ) -> None:
     safe_payload_json = None
     if isinstance(request_payload, dict):
-        # 보안: BYOK 키 등 민감 필드는 DB에 저장하지 않음
+        # 보안: BYOK 키 등 민감 필드는 DB에 저장하지 않음 (재시작 시 판별용 불리언 플래그만 기록)
         sanitized = {
             k: v for k, v in request_payload.items()
             if k not in ("custom_api_key", "custom_base_url")
         }
+        if request_payload.get("custom_api_key"):
+            sanitized["has_byok"] = True
         safe_payload_json = json.dumps(sanitized, ensure_ascii=False)
     now = datetime.now(timezone.utc)
     with SessionLocal() as db:
@@ -187,6 +189,34 @@ def update_job_status(job_id: str, status: str, progress: Union[str, dict] = "")
                     job.progress = str(progress)
             job.updated_at = datetime.now(timezone.utc)
             db.commit()
+
+
+def list_pending_jobs(limit: int = 20) -> List[Dict[str, Any]]:
+    """N3: 기동 시 자동 재인입할 pending 상태의 Job 목록을 오래된 순으로 조회합니다."""
+    with SessionLocal() as db:
+        rows = (
+            db.query(Job)
+            .filter(Job.status == "pending")
+            .order_by(Job.created_at.asc())
+            .limit(max(1, int(limit)))
+            .all()
+        )
+        result = []
+        for job in rows:
+            parsed_payload = None
+            raw_payload = getattr(job, "request_payload", None)
+            if raw_payload and isinstance(raw_payload, str) and raw_payload.strip():
+                try:
+                    parsed_payload = json.loads(raw_payload)
+                except Exception:
+                    parsed_payload = None
+            result.append({
+                "id": job.id,
+                "user_id": job.user_id,
+                "url": job.url,
+                "request_payload": parsed_payload,
+            })
+        return result
 
 def finish_job(job_id: str, document: Dict[str, str], url: str = None, title: str = None) -> None:
     with SessionLocal() as db:

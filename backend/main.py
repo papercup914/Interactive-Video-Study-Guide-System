@@ -80,7 +80,16 @@ async def startup_event():
                 print(f"[Job Reaper Warning] {e}")
             await asyncio.sleep(300)
 
-    for coro in (_bg_cache_cleanup(), _bg_stale_job_reaper()):
+    async def _bg_recover_pending_jobs():
+        try:
+            from backend.services.worker_queue import guide_worker_queue
+            recovered = await guide_worker_queue.recover_pending_jobs()
+            if recovered > 0:
+                print(f"[Startup Recovery] Re-enqueued {recovered} pending job(s) from database.")
+        except Exception as e:
+            print(f"[Startup Recovery Warning] {e}")
+
+    for coro in (_bg_cache_cleanup(), _bg_recover_pending_jobs(), _bg_stale_job_reaper()):
         task = asyncio.create_task(coro)
         _startup_tasks.add(task)
         task.add_done_callback(_startup_tasks.discard)

@@ -103,9 +103,8 @@ async def start_guide_generation(
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
     
-    # [일일 쿼터 제한]
-    # 1. 사용자가 유효한 형식의 개인 API 키(BYOK)를 입력한 경우
-    # 2. 명시적 로컬 개발 환경(APP_ENV=development 또는 DISABLE_QUOTA=true)인 경우에만 면제
+    # [일일 쿼터 제한 및 입력/업로드 선검증 (N9)]
+    # 1. BYOK 키 형식 및 업로드 파일 확장자/크기를 쿼터 차감·Job 생성보다 먼저 검증
     is_local_dev = _is_quota_bypassed()
     has_byok = _is_valid_byok_key(cleaned_custom_key)
     if cleaned_custom_key and not has_byok:
@@ -113,17 +112,64 @@ async def start_guide_generation(
             status_code=400,
             detail="유효하지 않은 API 키 형식입니다. 올바른 개인 API 키를 입력해 주세요."
         )
+
+    job_id = f"job_{uuid.uuid4().hex}"
+    is_force = force_refresh.lower() == "true"
+
+    file_paths = []
+    allowed_exts = {".pdf", ".txt", ".md"}
+    max_file_bytes = 20 * 1024 * 1024  # 20MB
+
+    def _cleanup_uploaded_files(paths: List[str]) -> None:
+        for p in paths:
+            try:
+                if p and os.path.isfile(p):
+                    os.remove(p)
+            except Exception:
+                pass
+
+    if files:
+        os.makedirs("backend/tmp", exist_ok=True)
+        try:
+            for f in files:
+                if f and f.filename:
+                    ext = os.path.splitext(os.path.basename(f.filename))[1].lower()
+                    if ext not in allowed_exts:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"지원하지 않는 파일 형식입니다({ext}). PDF, TXT, MD 파일만 업로드할 수 있습니다.",
+                        )
+                    safe_name = f"{job_id}_{uuid.uuid4().hex[:8]}{ext}"
+                    path = os.path.join("backend", "tmp", safe_name)
+                    written = 0
+                    with open(path, "wb") as buffer:
+                        while True:
+                            chunk = f.file.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > max_file_bytes:
+                                buffer.close()
+                                try:
+                                    os.remove(path)
+                                except Exception:
+                                    pass
+                                raise HTTPException(status_code=413, detail="업로드 파일은 최대 20MB까지 허용됩니다.")
+                            buffer.write(chunk)
+                    file_paths.append(path)
+        except Exception:
+            _cleanup_uploaded_files(file_paths)
+            raise
+
     if not has_byok and not is_local_dev:
         quota_target = _resolve_quota_bucket(request, user_id)
         allowed, used_count, max_limit = await asyncio.to_thread(check_and_increment_quota, quota_target, 3)
         if not allowed:
+            _cleanup_uploaded_files(file_paths)
             raise HTTPException(
                 status_code=429,
                 detail=f"오늘 무료 생성 한도({max_limit}회)를 모두 소진하셨습니다. 내일 다시 시도하시거나 커스텀 API 키를 입력해 주세요."
             )
-
-    job_id = f"job_{uuid.uuid4().hex}"
-    is_force = force_refresh.lower() == "true"
 
     request_data = {
         "url": url,
@@ -138,57 +184,33 @@ async def start_guide_generation(
         "user_id": user_id
     }
 
-    # P1-03: 생성 시점에 url과 요청 파라미터(BYOK 키 제외)를 Job에 영속화
-    await asyncio.to_thread(create_job, job_id, user_id, url, request_data)
-    
-    file_paths = []
-    allowed_exts = {".pdf", ".txt", ".md"}
-    max_file_bytes = 20 * 1024 * 1024  # 20MB
-    if files:
-        os.makedirs("backend/tmp", exist_ok=True)
-        for f in files:
-            if f and f.filename:
-                ext = os.path.splitext(os.path.basename(f.filename))[1].lower()
-                if ext not in allowed_exts:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"지원하지 않는 파일 형식입니다({ext}). PDF, TXT, MD 파일만 업로드할 수 있습니다.",
-                    )
-                safe_name = f"{job_id}_{uuid.uuid4().hex[:8]}{ext}"
-                path = os.path.join("backend", "tmp", safe_name)
-                written = 0
-                with open(path, "wb") as buffer:
-                    while True:
-                        chunk = f.file.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        written += len(chunk)
-                        if written > max_file_bytes:
-                            buffer.close()
-                            try:
-                                os.remove(path)
-                            except Exception:
-                                pass
-                            raise HTTPException(status_code=413, detail="업로드 파일은 최대 20MB까지 허용됩니다.")
-                        buffer.write(chunk)
-                file_paths.append(path)
-            
-    await dispatch_guide_job(job_id, request_data, file_paths)
+    # P1-03 / N9: 검증과 쿼터 통과 후 Job 영속화 및 큐 디스패치 (실패 시 임시 파일 정리)
+    try:
+        await asyncio.to_thread(create_job, job_id, user_id, url, request_data)
+        await dispatch_guide_job(job_id, request_data, file_paths)
+    except Exception:
+        _cleanup_uploaded_files(file_paths)
+        raise
 
     return {"job_id": job_id, "status": "processing"}
 
 @router.get("/check")
-async def check_existing_guide(url: str):
+async def check_existing_guide(
+    url: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """N7: 인증된 현재 사용자 소유 가이드 범위에서만 중복 여부를 확인합니다."""
     vid = extract_video_id(url)
     if not vid:
         return {"exists": False}
-        
-    guides = await asyncio.to_thread(get_all_study_guides)
+
+    user_id = current_user.get("id") if current_user else None
+    guides = await asyncio.to_thread(get_all_study_guides, user_id, False)
     for row in guides:
         row_vid = extract_video_id(row.get("url", ""))
         if row_vid == vid:
             return {"exists": True, "job_id": row["id"]}
-            
+
     return {"exists": False}
 
 from backend.constants.presets import (
@@ -236,10 +258,11 @@ def build_presets_map(sibling_guides: list, target_title: str) -> dict:
 async def get_video_presets(
     job_id: Optional[str] = None,
     url: Optional[str] = None,
-    current_user: Optional[dict] = Depends(get_optional_user),
+    current_user: dict = Depends(get_current_user),
 ):
     """
     특정 가이드(job_id) 또는 영상 URL에 해당하는 모든 형제 프리셋(9종) 목록을 반환합니다.
+    N8: 인증 필수화 및 소유자 미지정(NULL) 레거시 가이드 비공개 처리.
     """
     try:
         target_title = ""
@@ -248,16 +271,16 @@ async def get_video_presets(
 
         current_guide = None
         if job_id:
-            current_guide = get_study_guide(job_id)
+            current_guide = await asyncio.to_thread(get_study_guide, job_id)
             if current_guide:
-                # 소유자가 지정된 타인의 가이드인 경우 조회 차단
+                # N8: 소유자가 없거나(NULL 레거시) 타인 소유 가이드인 경우 조회 차단
                 guide_owner = current_guide.get("user_id")
-                if guide_owner and guide_owner != user_id:
+                if not guide_owner or guide_owner != user_id:
                     raise HTTPException(status_code=404, detail="Guide not found")
                 target_url = current_guide.get("url") or target_url
                 target_title = current_guide.get("title") or ""
 
-        all_guides = get_all_study_guides(user_id=user_id, include_legacy=False) if user_id else []
+        all_guides = await asyncio.to_thread(get_all_study_guides, user_id, False) if user_id else []
         if current_guide and not any(g.get("id") == current_guide.get("id") for g in all_guides):
             all_guides.append(current_guide)
                 

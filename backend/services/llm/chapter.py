@@ -24,6 +24,7 @@ from backend.services.llm.cache import (
 from backend.services.llm.validators import (
     sanitize_chapter_narrative,
     validate_chapter_narrative,
+    measure_source_grounding,
     FORBIDDEN_START_PATTERN,
     INTERACTIVE_TAG_PATTERN
 )
@@ -108,24 +109,37 @@ async def async_generate_chapter_content(
     cache_dir = _get_cache_dir()
     cache_file = os.path.join(cache_dir, f"{cache_hash}.txt")
     
-    # P1-12: pipeline_config에서 최소 글자 수 설정 실연결
-    cfg_min_chars = None
-    cfg_min_narrative = None
+    # N6 / P1-12: pipeline_config의 guardrails 키를 프리셋별로 정합 연결
+    is_summary_preset = (length_preset == "핵심 요약")
+    default_min_chars = 1000 if is_summary_preset else 1500
+    default_narrative_min = 800 if is_summary_preset else 1200
+    target_min_chars = default_min_chars
+    target_narrative_min = default_narrative_min
+    min_grounding_score = 0.03
     try:
         from backend.services.pipeline_config import get_pipeline_config
         pcfg = get_pipeline_config()
-        val_cfg = pcfg.get("validation", {}) if isinstance(pcfg, dict) else {}
-        if isinstance(val_cfg.get("min_chars"), int) and val_cfg["min_chars"] >= 300:
-            cfg_min_chars = val_cfg["min_chars"]
-        if isinstance(val_cfg.get("min_narrative_chars"), int) and val_cfg["min_narrative_chars"] >= 200:
-            cfg_min_narrative = val_cfg["min_narrative_chars"]
+        if isinstance(pcfg, dict):
+            guard_cfg = pcfg.get("guardrails", {})
+            val_cfg = pcfg.get("validation", {})
+            if isinstance(guard_cfg, dict):
+                total_key = "min_total_chars_summary" if is_summary_preset else "min_total_chars_detailed"
+                narr_key = "min_narrative_chars_summary" if is_summary_preset else "min_narrative_chars_detailed"
+                if isinstance(guard_cfg.get(total_key), int) and guard_cfg[total_key] >= 300:
+                    target_min_chars = guard_cfg[total_key]
+                if isinstance(guard_cfg.get(narr_key), int) and guard_cfg[narr_key] >= 200:
+                    target_narrative_min = guard_cfg[narr_key]
+                raw_grounding = guard_cfg.get("min_source_grounding_score")
+                if isinstance(raw_grounding, (int, float)) and 0.0 <= float(raw_grounding) <= 1.0:
+                    min_grounding_score = float(raw_grounding)
+            # 하위 호환: validation 키가 별도 주입된 경우 보조 반영
+            if isinstance(val_cfg, dict):
+                if isinstance(val_cfg.get("min_chars"), int) and val_cfg["min_chars"] >= 300:
+                    target_min_chars = val_cfg["min_chars"]
+                if isinstance(val_cfg.get("min_narrative_chars"), int) and val_cfg["min_narrative_chars"] >= 200:
+                    target_narrative_min = val_cfg["min_narrative_chars"]
     except Exception:
         pass
-
-    default_min_chars = 1000 if length_preset == "핵심 요약" else 1500
-    default_narrative_min = 800 if length_preset == "핵심 요약" else 1200
-    target_min_chars = min(default_min_chars, cfg_min_chars) if (length_preset == "핵심 요약" and cfg_min_chars) else (cfg_min_chars or default_min_chars)
-    target_narrative_min = min(default_narrative_min, cfg_min_narrative) if (length_preset == "핵심 요약" and cfg_min_narrative) else (cfg_min_narrative or default_narrative_min)
     
     if not force_refresh and os.path.exists(cache_file):
         try:
@@ -492,6 +506,21 @@ async def async_generate_chapter_content(
                 min_chars=target_min_chars, 
                 min_narrative_chars=target_narrative_min
             )
+            # P1-06: 한국어 원문이 충분히 제공된 경우 원문 근거 중첩률(grounding) 검증 연결
+            if (
+                is_valid
+                and min_grounding_score > 0
+                and isinstance(context_data, str)
+                and not context_data.startswith("GEMINI_FILE_URI::")
+                and len(re.findall(r'[가-힣]', context_data)) >= 100
+            ):
+                grounding_score = measure_source_grounding(result, context_data)
+                if grounding_score < min_grounding_score:
+                    is_valid = False
+                    reason = (
+                        f"원문 근거 중첩률 미달 ({grounding_score:.3f} < {min_grounding_score:.3f}): "
+                        f"원문 핵심 개념과 용어를 충분히 반영해 다시 작성하십시오."
+                    )
             if is_valid:
                 break
                 

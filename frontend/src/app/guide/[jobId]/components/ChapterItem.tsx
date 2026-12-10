@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useRef, useEffect, useMemo } from "react";
-import { PlayCircle, MessageSquare } from "lucide-react";
+import { PlayCircle, MessageSquare, AlertTriangle } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
@@ -27,6 +27,7 @@ export interface ChapterItemProps {
   jobId: string;
   openRSVP: (s: string) => void;
   isInteractiveMode?: boolean;
+  chapterMeta?: { status?: string; reason?: string };
 }
 
 export function ChapterItem({
@@ -39,7 +40,8 @@ export function ChapterItem({
   getProcessedMarkdown,
   jobId,
   openRSVP,
-  isInteractiveMode = true
+  isInteractiveMode = true,
+  chapterMeta
 }: ChapterItemProps) {
   const [clusters, setClusters] = useState<{ id: string, top: number, notes: Note[] }[]>([]);
   const chapterRef = useRef<HTMLElement>(null);
@@ -107,6 +109,21 @@ export function ChapterItem({
           </button>
         </div>
         
+        {chapterMeta?.status === "fallback" && (
+          <div
+            role="alert"
+            className="mb-5 flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50/90 dark:border-amber-700/60 dark:bg-amber-950/40 px-4 py-3 text-sm text-amber-900 dark:text-amber-200"
+          >
+            <AlertTriangle size={18} className="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <div className="space-y-0.5">
+              <p className="font-bold">기본 템플릿으로 대체된 챕터입니다</p>
+              <p className="text-xs leading-relaxed opacity-90">
+                {chapterMeta.reason || "AI 생성 중 일시적인 오류가 발생하여 기본 요약 템플릿이 표시되었습니다. 상단의 재생성 기능으로 다시 생성할 수 있습니다."}
+              </p>
+            </div>
+          </div>
+        )}
+
         <div className="prose prose-neutral dark:prose-invert max-w-none break-words w-full overflow-hidden prose-pre:max-w-full prose-pre:overflow-x-auto prose-img:max-w-full prose-headings:font-extrabold prose-a:text-foreground prose-a:underline prose-blockquote:border-l-4 prose-blockquote:border-foreground/40 prose-blockquote:bg-muted/30 prose-blockquote:p-4 md:prose-blockquote:p-5 prose-blockquote:rounded-xl md:prose-blockquote:rounded-2xl prose-blockquote:not-italic prose-li:marker:text-foreground/70 text-base leading-relaxed md:text-lg">
           <ErrorBoundary chapterTitle={section}>
             <ReactMarkdown 
