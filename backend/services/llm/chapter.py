@@ -326,7 +326,6 @@ async def async_generate_chapter_content(
         elif "nemotron" in p_lower or "nvidia" in p_lower:
             target_model = "nvidia/nemotron-3.5-lightning:free"
 
-        client = get_async_openai_client(target_provider, custom_api_key=custom_api_key, custom_base_url=custom_base_url, timeout=30.0)
         candidate_models = [target_model]
         for fallback_m in (
             "google/gemma-4-26b-a4b-it:free",
@@ -338,10 +337,11 @@ async def async_generate_chapter_content(
         last_error = None
         for cur_model in candidate_models:
             clean_m = cur_model.replace("openrouter/", "") if "/" in cur_model and cur_model.startswith("openrouter/") else cur_model
+            # N11: 호출마다 생성되는 AsyncOpenAI 클라이언트를 finally에서 반드시 close()하여 소켓/커넥션 누수 방지
             if ":free" in cur_model or "openrouter" in cur_model:
                 cur_client = get_async_openai_client("openrouter", custom_api_key=custom_api_key, custom_base_url=None, timeout=35.0)
             else:
-                cur_client = client
+                cur_client = get_async_openai_client(target_provider, custom_api_key=custom_api_key, custom_base_url=custom_base_url, timeout=30.0)
 
             try:
                 response = await asyncio.wait_for(
@@ -363,6 +363,15 @@ async def async_generate_chapter_content(
                 last_error = e
                 print(f"[Warning] Chapter generation failed on {clean_m}: {e}. Trying fallback model if available...")
                 continue
+            finally:
+                close_fn = getattr(cur_client, "close", None)
+                if callable(close_fn):
+                    try:
+                        maybe_coro = close_fn()
+                        if asyncio.iscoroutine(maybe_coro):
+                            await maybe_coro
+                    except Exception:
+                        pass
         if last_error:
             raise last_error
         raise RuntimeError(f"All candidate models failed for {target_provider}.")

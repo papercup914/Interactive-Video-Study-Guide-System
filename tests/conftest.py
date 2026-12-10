@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlparse
 import pytest
 
 # 프로젝트 루트를 sys.path 최상단에 추가
@@ -20,8 +21,9 @@ if _PROJECT_ROOT not in sys.path:
 # 외부 환경에 postgres URL이 명시적으로 들어온 경우 즉시 차단 (운영 DB 보호)
 _existing_db_url = os.environ.get("DATABASE_URL", "").strip().lower()
 if _existing_db_url.startswith(("postgres://", "postgresql://", "postgresql+")):
+    _scheme = urlparse(_existing_db_url).scheme or "postgresql"
     pytest.exit(
-        f"[SAFETY GUARD] 운영/원격 PostgreSQL DB({os.environ.get('DATABASE_URL', '')[:24]}...)에 "
+        f"[SAFETY GUARD] 운영/원격 PostgreSQL DB(scheme={_scheme})에 "
         "대한 테스트 실행이 차단되었습니다. DATABASE_URL을 해제하거나 SQLite로 지정하세요.",
         returncode=2,
     )

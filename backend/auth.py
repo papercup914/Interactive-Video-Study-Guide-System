@@ -10,9 +10,21 @@ def get_supabase_jwt_secret() -> str:
     """Retrieve the Supabase JWT secret from environment variables."""
     return os.getenv("SUPABASE_JWT_SECRET", "").strip()
 
+def _get_app_env() -> str:
+    """N14: config.py와 동일하게 미설정 시 production을 기본값으로 사용합니다."""
+    raw = os.getenv("APP_ENV")
+    if raw is not None and raw.strip():
+        return raw.strip().lower()
+    try:
+        from backend.config import settings
+        return (settings.app_env or "production").strip().lower()
+    except Exception:
+        return "production"
+
+
 def is_auth_disabled() -> bool:
     """Check if authentication is explicitly disabled for local offline testing."""
-    app_env = os.getenv("APP_ENV", "development").lower()
+    app_env = _get_app_env()
     if app_env in ("production", "prod"):
         # 운영 환경에서는 DISABLE_AUTH 설정이 있어도 절대 비활성화하지 않음 (보안 안전망)
         return False
@@ -30,7 +42,7 @@ async def get_current_user(
     """
     jwt_secret = get_supabase_jwt_secret()
     auth_disabled = is_auth_disabled()
-    app_env = os.getenv("APP_ENV", "development").lower()
+    app_env = _get_app_env()
     is_dev = app_env in ("development", "dev", "local")
 
     # Local development explicit fallback

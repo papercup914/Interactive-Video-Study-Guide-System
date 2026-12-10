@@ -1,8 +1,10 @@
 import asyncio
 import json
 import os
+import time
+from collections import defaultdict, deque
 from fastapi import APIRouter, HTTPException, Request, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Dict, Any, Literal
 from google import genai
 from google.genai import types as genai_types
@@ -10,14 +12,31 @@ from backend.auth import get_current_user
 
 router = APIRouter()
 
+# N12: 사용자별 슬라이딩 윈도우 Rate Limiter (분당 20회 기본)
+_RATE_BUCKETS: Dict[str, deque] = defaultdict(deque)
+
+
+def _enforce_rate_limit(bucket_key: str, max_calls: int = 20, window_sec: int = 60) -> None:
+    now = time.monotonic()
+    q = _RATE_BUCKETS[bucket_key]
+    while q and (now - q[0]) > window_sec:
+        q.popleft()
+    if len(q) >= max_calls:
+        raise HTTPException(
+            status_code=429,
+            detail=f"요청이 너무 많습니다. {window_sec}초에 최대 {max_calls}회까지 허용됩니다.",
+        )
+    q.append(now)
+
+
 class ChatMessage(BaseModel):
-    role: str
-    content: str
+    role: str = Field(..., max_length=32)
+    content: str = Field(..., max_length=4000)
 
 class DiscussionRequest(BaseModel):
-    section_content: str
-    history: List[ChatMessage]
-    message: str
+    section_content: str = Field(..., max_length=20000)
+    history: List[ChatMessage] = Field(default_factory=list, max_length=30)
+    message: str = Field(..., max_length=4000)
 
 @router.post("/chat")
 async def chat(
@@ -25,6 +44,7 @@ async def chat(
     req: Request,
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
+    _enforce_rate_limit(f"discussion_chat:{current_user.get('id', 'anon')}", max_calls=20, window_sec=60)
     try:
         qa_test_mode = req.headers.get("x-qa-test-mode", "false").lower() == "true"
         correlation_id = req.headers.get("x-correlation-id", "unknown")
@@ -75,11 +95,11 @@ async def chat(
 
 
 class FeynmanEvaluateRequest(BaseModel):
-    concept_summary: str
-    user_explanation: str
-    target_persona: str = ""
-    scenario: str = ""
-    attempt: int = 1
+    concept_summary: str = Field(..., max_length=12000)
+    user_explanation: str = Field(..., max_length=8000)
+    target_persona: str = Field("", max_length=200)
+    scenario: str = Field("", max_length=500)
+    attempt: int = Field(1, ge=1, le=20)
 
 
 class FeynmanVerdict(BaseModel):
@@ -100,6 +120,7 @@ async def evaluate_feynman_explanation(
     P1-13: 학습자의 파인만 설명을 기준 개념 요약(concept_summary)과 대조하여
     구조화된 JSON 판정(맞은 부분, 빠진 핵심, 오개념, 다음 질문, 숙련도)을 반환합니다.
     """
+    _enforce_rate_limit(f"feynman_eval:{current_user.get('id', 'anon')}", max_calls=20, window_sec=60)
     explanation = (request.user_explanation or "").strip()
     if len(explanation) < 5 or len(set(explanation.replace(" ", ""))) < 3:
         raise HTTPException(

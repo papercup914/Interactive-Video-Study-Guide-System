@@ -35,11 +35,8 @@ class AppSettings(BaseSettings):
     chapter_generation_concurrency: int = Field(default=3, alias="CHAPTER_GENERATION_CONCURRENCY")
     batch_cooldown_seconds: float = Field(default=1.0, alias="BATCH_COOLDOWN_SECONDS")
 
-    # 데이터베이스 및 캐시
+    # 데이터베이스
     database_url: str = Field(default="sqlite:///./backend/data/jobs.db", alias="DATABASE_URL")
-    redis_url: str = Field(default="redis://localhost:6379/0", alias="REDIS_URL")
-    celery_broker_url: Optional[str] = Field(default=None, alias="CELERY_BROKER_URL")
-    celery_result_backend: Optional[str] = Field(default=None, alias="CELERY_RESULT_BACKEND")
 
     # 인증 및 보안
     supabase_jwt_secret: str = Field(default="", alias="SUPABASE_JWT_SECRET")
@@ -50,12 +47,6 @@ class AppSettings(BaseSettings):
     # YouTube 관련 설정
     youtube_cookies_text: Optional[str] = Field(default=None, alias="YOUTUBE_COOKIES_TEXT")
     youtube_innertube_key: Optional[str] = Field(default=None, alias="YOUTUBE_INNERTUBE_KEY")
-
-    def get_celery_broker(self) -> str:
-        return self.celery_broker_url or self.redis_url or "redis://localhost:6379/0"
-
-    def get_celery_backend(self) -> str:
-        return self.celery_result_backend or self.redis_url or "redis://localhost:6379/0"
 
     def validate_keys_on_startup(self) -> list[str]:
         """필수 API 키 및 보안 설정 존재 여부를 확인하고 경고 목록을 반환합니다."""

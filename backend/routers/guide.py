@@ -432,15 +432,20 @@ def get_history(current_user: Optional[dict] = Depends(get_optional_user)):
         summary_history.append(summary_item)
     return summary_history
 
+from pydantic import Field
+from backend.routers.discussion import _enforce_rate_limit
+
+
 class AskRequest(BaseModel):
-    selected_text: str
-    context: str
-    question: str
-    provider: str
-    learner_profile: str = ""
+    selected_text: str = Field(..., max_length=4000)
+    context: str = Field(..., max_length=20000)
+    question: str = Field(..., max_length=2000)
+    provider: str = Field(..., max_length=120)
+    learner_profile: str = Field("", max_length=4000)
 
 @router.post("/ask")
 async def ask_question(request: AskRequest, current_user: dict = Depends(get_current_user)):
+    _enforce_rate_limit(f"guide_ask:{current_user.get('id', 'anon')}", max_calls=20, window_sec=60)
     from backend.services.llm import generate_answer
     try:
         loop = asyncio.get_event_loop()

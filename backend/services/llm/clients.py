@@ -200,7 +200,7 @@ def validate_custom_base_url(url: str) -> str:
     if parsed.scheme.lower() != "https":
         raise ValueError("custom_base_url은 https:// 스킴만 허용됩니다.")
 
-    hostname = (parsed.hostname or "").strip().lower()
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     if not hostname:
         raise ValueError("custom_base_url에 유효한 호스트명이 필요합니다.")
 
@@ -208,11 +208,16 @@ def validate_custom_base_url(url: str) -> str:
     if hostname in blocked_hosts or hostname.endswith((".local", ".internal", ".localhost")):
         raise ValueError(f"허용되지 않은 내부 호스트입니다: {hostname}")
 
+    cgnat_net = ipaddress.ip_network("100.64.0.0/10")
+
     def _is_forbidden_ip(ip_str: str) -> bool:
         try:
             ip_obj = ipaddress.ip_address(ip_str)
+            if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in cgnat_net:
+                return True
             return (
-                ip_obj.is_private
+                not ip_obj.is_global
+                or ip_obj.is_private
                 or ip_obj.is_loopback
                 or ip_obj.is_link_local
                 or ip_obj.is_multicast
@@ -220,7 +225,7 @@ def validate_custom_base_url(url: str) -> str:
                 or ip_obj.is_unspecified
             )
         except ValueError:
-            return False
+            return True
 
     # IP 리터럴 직접 검사
     try:
@@ -232,15 +237,17 @@ def validate_custom_base_url(url: str) -> str:
         if "허용되지 않습니다" in str(e):
             raise
 
-    # 도메인인 경우 DNS 해석 결과 중 내부 IP가 포함되는지 검사 (오프라인/DNS 실패 시에도 IP 리터럴 차단은 유지)
+    # N10: 도메인 DNS 해석 실패 시 fail-closed 거부 및 모든 해석 IP가 글로벌 공인 IP인지 검증
     try:
         infos = socket.getaddrinfo(hostname, None)
+        if not infos:
+            raise ValueError(f"호스트명의 IP 주소를 확인할 수 없습니다: {hostname}")
         for info in infos:
             addr = info[4][0]
             if _is_forbidden_ip(addr):
                 raise ValueError(f"내부 네트워크 IP로 해석되는 호스트는 허용되지 않습니다: {hostname}")
     except socket.gaierror:
-        pass
+        raise ValueError(f"호스트명을 DNS로 확인할 수 없습니다: {hostname}")
 
     return cleaned
 

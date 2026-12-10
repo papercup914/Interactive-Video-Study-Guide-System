@@ -992,6 +992,75 @@ def test_n7_n8_n9_check_auth_legacy_presets_blocked_and_upload_order(client):
         delete_study_guide(gid_legacy)
 
 
+def test_n10_n14_p0_06_ssrf_hardening_auth_env_default_and_celery_removed(monkeypatch):
+    """N10(SSRF fail-closed/CGNAT/끝점 차단), N14(auth.py APP_ENV 기본 production), P0-06(celery_app 제거) 검증"""
+    from backend.services.llm.clients import validate_custom_base_url
+    from backend.auth import is_auth_disabled
+
+    # N10: 끝점 우회, CGNAT, 미해석 NXDOMAIN 모두 거부
+    for bad_url in (
+        "https://metadata.google.internal./v1",
+        "https://100.64.0.1/v1",
+        "https://nonexistent-host-xyz-99999.invalid/v1",
+    ):
+        with pytest.raises(ValueError):
+            validate_custom_base_url(bad_url)
+
+    # N14: APP_ENV 미설정 + DISABLE_AUTH=true여도 기본 production이므로 인증 유지
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("DISABLE_AUTH", "true")
+    assert is_auth_disabled() is False
+
+    # P0-06: 미사용 backend/celery_app.py 제거 확인
+    project_root = Path(__file__).resolve().parent.parent
+    assert not (project_root / "backend" / "celery_app.py").exists()
+
+
+def test_n12_n15_input_limits_rate_limit_and_pipeline_config_auth_order(client):
+    """N12(입력 길이 제한·rate limit 429) 및 N15(PUT /pipeline/config 무인증 401 우선 반환) 검증"""
+    from fastapi import HTTPException
+    from backend.routers.discussion import _enforce_rate_limit
+
+    headers = {"Authorization": f"Bearer {_make_jwt('user-n12-limit')}"}
+
+    # N12: 12,000자 초과 concept_summary -> 422
+    res_feynman_big = client.post(
+        "/api/discussion/feynman/evaluate",
+        json={
+            "concept_summary": "A" * 15000,
+            "user_explanation": "테스트 설명입니다 충분히 깁니다.",
+        },
+        headers=headers,
+    )
+    assert res_feynman_big.status_code == 422
+
+    # N12: 2,000자 초과 question -> 422
+    res_ask_big = client.post(
+        "/api/guide/ask",
+        json={
+            "selected_text": "텍스트",
+            "context": "문맥",
+            "question": "Q" * 3000,
+            "provider": "Google Gemini",
+        },
+        headers=headers,
+    )
+    assert res_ask_big.status_code == 422
+
+    # N12: 슬라이딩 윈도우 rate limiter 429 검증
+    bucket = f"test_rl_{uuid.uuid4().hex[:8]}"
+    _enforce_rate_limit(bucket, max_calls=2, window_sec=60)
+    _enforce_rate_limit(bucket, max_calls=2, window_sec=60)
+    with pytest.raises(HTTPException) as exc_info:
+        _enforce_rate_limit(bucket, max_calls=2, window_sec=60)
+    assert exc_info.value.status_code == 429
+
+    # N15: PUT /api/admin/pipeline/config 무인증 + 빈 바디 -> 422가 아닌 401
+    res_unauth_put = client.put("/api/admin/pipeline/config", json={})
+    assert res_unauth_put.status_code == 401
+
+
+
 
 
 

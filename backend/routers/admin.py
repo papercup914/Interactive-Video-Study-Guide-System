@@ -653,12 +653,16 @@ class PipelineSimulationRequest(BaseModel):
     raw_title: Optional[str] = "인터랙티브 AI 학습 가이드 시뮬레이션"
     config_override: Optional[Dict[str, Any]] = None
 
-@router.get("/pipeline/config")
-async def get_pipeline_config_endpoint(
+def _require_admin_secret_dep(
     x_admin_secret: Optional[str] = Header(None, alias="X-Admin-Secret")
-):
-    """현재 학습 가이드 생성 파이프라인의 모든 매커니즘 설정과 프리셋 목록을 조회합니다."""
+) -> None:
+    """N15: 본문 검증(422)보다 먼저 관리자 인증(401)을 수행하는 FastAPI Dependency."""
     check_admin_secret(x_admin_secret)
+
+
+@router.get("/pipeline/config", dependencies=[Depends(_require_admin_secret_dep)])
+async def get_pipeline_config_endpoint():
+    """현재 학습 가이드 생성 파이프라인의 모든 매커니즘 설정과 프리셋 목록을 조회합니다."""
     config = get_pipeline_config()
     presets = get_all_presets_meta()
     return {
@@ -667,13 +671,11 @@ async def get_pipeline_config_endpoint(
         "presets": presets
     }
 
-@router.put("/pipeline/config")
+@router.put("/pipeline/config", dependencies=[Depends(_require_admin_secret_dep)])
 async def update_pipeline_config_endpoint(
     req: PipelineConfigUpdateRequest,
-    x_admin_secret: Optional[str] = Header(None, alias="X-Admin-Secret")
 ):
     """관리자가 수정한 파이프라인 매커니즘 설정을 DB에 영속화하고 즉시 적용합니다."""
-    check_admin_secret(x_admin_secret)
     try:
         updated = update_pipeline_config(req.config)
         return {
@@ -684,12 +686,9 @@ async def update_pipeline_config_endpoint(
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"설정 저장 실패: {str(e)}")
 
-@router.post("/pipeline/reset")
-async def reset_pipeline_config_endpoint(
-    x_admin_secret: Optional[str] = Header(None, alias="X-Admin-Secret")
-):
+@router.post("/pipeline/reset", dependencies=[Depends(_require_admin_secret_dep)])
+async def reset_pipeline_config_endpoint():
     """모든 생성 파이프라인 설정을 시스템 초기 표준값(Factory Default)으로 리셋합니다."""
-    check_admin_secret(x_admin_secret)
     try:
         reset_config = reset_pipeline_config_to_defaults()
         return {
@@ -700,13 +699,11 @@ async def reset_pipeline_config_endpoint(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"초기화 실패: {str(e)}")
 
-@router.post("/pipeline/apply-preset")
+@router.post("/pipeline/apply-preset", dependencies=[Depends(_require_admin_secret_dep)])
 async def apply_preset_endpoint(
     req: ApplyPresetRequest,
-    x_admin_secret: Optional[str] = Header(None, alias="X-Admin-Secret")
 ):
     """선택한 추천 프리셋(초고속 경량, 표준 균형, 학술 심화 등)을 즉시 적용합니다."""
-    check_admin_secret(x_admin_secret)
     try:
         applied = apply_pipeline_preset(req.preset_key)
         return {
@@ -717,16 +714,14 @@ async def apply_preset_endpoint(
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"프리셋 적용 실패: {str(e)}")
 
-@router.post("/pipeline/test-simulate")
+@router.post("/pipeline/test-simulate", dependencies=[Depends(_require_admin_secret_dep)])
 async def simulate_pipeline_generation(
     req: PipelineSimulationRequest,
-    x_admin_secret: Optional[str] = Header(None, alias="X-Admin-Secret")
 ):
     """
     관리자 샌드박스: 현재 또는 임시 설정으로 목차 추출 또는 챕터 1개 생성을 즉석에서 시뮬레이션하고,
     품질 검증 통과 여부 및 소요 시간, 결과물을 반환합니다.
     """
-    check_admin_secret(x_admin_secret)
     import time
     from backend.services.llm import generate_outline, async_generate_chapter_content, validate_chapter_narrative
     
