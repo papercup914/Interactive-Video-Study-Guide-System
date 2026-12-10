@@ -1,0 +1,69 @@
+name: Supabase Keep-Alive
+
+on:
+  schedule:
+    # 3일마다 03:17 UTC (12:17 KST) 실행 — Supabase 무료 플랜 7일 비활성 일시중지 방지
+    # 정각(00분) 스케줄러 혼잡을 피하기 위해 17분으로 분산
+    - cron: "17 3 */3 * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: supabase-keep-alive
+  cancel-in-progress: true
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping Supabase Auth & PostgREST
+        shell: bash
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${SUPABASE_URL:-}" ] || [ -z "${SUPABASE_ANON_KEY:-}" ]; then
+            echo "::error::Missing required GitHub Actions secrets: SUPABASE_URL and/or SUPABASE_ANON_KEY"
+            exit 1
+          fi
+
+          BASE_URL="${SUPABASE_URL%/}"
+          if [[ ! "$BASE_URL" =~ ^https:// ]]; then
+            echo "::error::SUPABASE_URL must start with https://"
+            exit 1
+          fi
+
+          echo "[1/2] Checking Supabase Auth health..."
+          AUTH_STATUS=$(curl -sS -o /tmp/auth_health.json -w "%{http_code}" \
+            --connect-timeout 10 --max-time 20 \
+            --retry 2 --retry-delay 5 --retry-connrefused \
+            -H "apikey: ${SUPABASE_ANON_KEY}" \
+            "${BASE_URL}/auth/v1/health" || echo "000")
+
+          echo "Auth health HTTP status: ${AUTH_STATUS}"
+          if [ "${AUTH_STATUS}" != "200" ]; then
+            echo "::error::Supabase Auth health check failed (HTTP ${AUTH_STATUS})"
+            cat /tmp/auth_health.json 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "[2/2] Sending PostgREST activity probe..."
+          REST_STATUS=$(curl -sS -o /tmp/rest_probe.json -w "%{http_code}" \
+            --connect-timeout 10 --max-time 20 \
+            --retry 2 --retry-delay 5 --retry-connrefused \
+            -H "apikey: ${SUPABASE_ANON_KEY}" \
+            "${BASE_URL}/rest/v1/_keepalive_probe?select=1" || echo "000")
+
+          echo "PostgREST probe HTTP status: ${REST_STATUS}"
+          # 200(테이블 존재) 또는 404(PGRST205: 인증 통과 후 스키마 캐시 조회)를 정상 활성 응답으로 인정
+          if [ "${REST_STATUS}" != "200" ] && [ "${REST_STATUS}" != "404" ]; then
+            echo "::error::Supabase PostgREST probe failed (HTTP ${REST_STATUS})"
+            cat /tmp/rest_probe.json 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "Supabase keep-alive completed successfully (Auth=${AUTH_STATUS}, PostgREST=${REST_STATUS})."
