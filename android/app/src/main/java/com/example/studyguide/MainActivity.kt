@@ -88,7 +88,7 @@ fun StudyGuideApp() {
                         loadWithOverviewMode = true
                         cacheMode = WebSettings.LOAD_DEFAULT
                         mediaPlaybackRequiresUserGesture = false
-                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                         userAgentString = "$userAgentString StudyGuideAndroidApp/1.0"
                     }
 
@@ -102,6 +102,22 @@ fun StudyGuideApp() {
                             super.onPageFinished(view, url)
                             canGoBack = view?.canGoBack() ?: false
                             isLoading = false
+                        }
+
+                        override fun onReceivedError(view: WebView?, request: android.webkit.WebResourceRequest?, error: android.webkit.WebResourceError?) {
+                            super.onReceivedError(view, request, error)
+                            if (request?.isForMainFrame == true) {
+                                isLoading = false
+                                Toast.makeText(context, "네트워크 접속 오류가 발생했습니다.", Toast.LENGTH_LONG).show()
+                            }
+                        }
+
+                        override fun onReceivedHttpError(view: WebView?, request: android.webkit.WebResourceRequest?, errorResponse: android.webkit.WebResourceResponse?) {
+                            super.onReceivedHttpError(view, request, errorResponse)
+                            if (request?.isForMainFrame == true) {
+                                isLoading = false
+                                Toast.makeText(context, "서버 응답 오류가 발생했습니다.", Toast.LENGTH_LONG).show()
+                            }
                         }
                     }
 
@@ -156,4 +172,3 @@ fun StudyGuideApp() {
         }
     }
 }
-

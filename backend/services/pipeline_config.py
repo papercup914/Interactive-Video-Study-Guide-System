@@ -34,7 +34,7 @@ DEFAULT_PIPELINE_CONFIG: Dict[str, Any] = {
         "max_retries": 3,
         "retry_multiplier": 1.5
     },
-    
+
     # 2) 목차(Outline) 생성 매커니즘
     "outline": {
         "use_official_chapters": True,
@@ -66,7 +66,7 @@ DEFAULT_PIPELINE_CONFIG: Dict[str, Any] = {
             ]
         }
     },
-    
+
     # 3) 챕터 본문 서술 매커니즘 & 프롬프트
     "chapter": {
         "zero_greeting_policy": True,
@@ -85,7 +85,7 @@ DEFAULT_PIPELINE_CONFIG: Dict[str, Any] = {
             "실무 활용 팁 / 주의사항"
         ]
     },
-    
+
     # 4) 인터랙티브 학습 위젯 규칙
     "widgets": {
         "feynman_enabled": True,
@@ -95,7 +95,7 @@ DEFAULT_PIPELINE_CONFIG: Dict[str, Any] = {
         "attachment_mode": "auto_one",  # auto_one (적합한 1개 자동 선택), all, disabled
         "require_strict_json": True
     },
-    
+
     # 5) 품질 검증 가드레일 임계치
     "guardrails": {
         "min_total_chars_summary": 1000,
@@ -112,7 +112,7 @@ DEFAULT_PIPELINE_CONFIG: Dict[str, Any] = {
             "맨 아래에 위젯 태그를 덧붙이십시오. 인사말은 절대 금지합니다."
         )
     },
-    
+
     # 6) 데이터 소스 및 자막 수집 파이프라인
     "sources": {
         "transcript_priority": ["youtube_transcript_api", "ytdlp_subtitles", "whisper_asr"],
@@ -120,6 +120,25 @@ DEFAULT_PIPELINE_CONFIG: Dict[str, Any] = {
         "clean_jina_scraped_noise": True,
         "enable_gemini_context_caching": True,
         "max_script_chars_for_caching": 12000
+    },
+
+    # 7) 영문 번역 및 현지화 표기 설정 (Localization & Terminology)
+    "localization": {
+        "keep_english_terms": [
+            "Dioxus", "Cognition", "Devin", "Rust", "Docker", "Kubernetes",
+            "LLM", "RAG", "PyTorch", "Next.js", "React", "Python", "FastAPI"
+        ],
+        "term_glossary": {
+            "Jonathan Kelley": "조나단 켈리",
+            "Paul Graham": "폴 그레이엄",
+            "Sam Altman": "샘 알트만",
+            "Ambitious software": "야심 찬 소프트웨어"
+        },
+        "style_mode": "natural_context",  # natural_context (문맥 의역), literal_academic (직역/학술), bilingual_parallel (원제 병기)
+        "custom_guidelines": (
+            "- IT/개발 분야 영상의 동사형 제목은 '~하기', '~구축 전략' 등 명사형으로 종결할 것.\n"
+            "- 챕터 도입부에서 영문 문장이 주어 위치에 덩그러니 남는 어색한 번역을 절대 만들지 말 것."
+        )
     }
 }
 
@@ -228,7 +247,7 @@ def get_pipeline_config(force_db_reload: bool = False) -> Dict[str, Any]:
     global _CACHED_CONFIG, _LAST_CACHE_TIME
     import time
     now = time.time()
-    
+
     if not force_db_reload and _CACHED_CONFIG is not None and (now - _LAST_CACHE_TIME < CACHE_TTL_SECONDS):
         return _CACHED_CONFIG
 
@@ -248,7 +267,7 @@ def get_pipeline_config(force_db_reload: bool = False) -> Dict[str, Any]:
                         return _CACHED_CONFIG
                 except Exception as parse_err:
                     print(f"[PipelineConfig Warning] JSON decode error: {parse_err}. Falling back to default.")
-            
+
             # DB에 설정이 없으면 최초 1회 기본값 영속화
             try:
                 new_row = SystemConfig(
@@ -262,7 +281,7 @@ def get_pipeline_config(force_db_reload: bool = False) -> Dict[str, Any]:
             except Exception as insert_err:
                 db.rollback()
                 print(f"[PipelineConfig] Could not seed default config to DB: {insert_err}")
-                
+
     except Exception as db_err:
         print(f"[PipelineConfig Warning] DB access failed: {db_err}. Returning fallback config.")
 
@@ -278,18 +297,18 @@ def update_pipeline_config(updates: Dict[str, Any]) -> Dict[str, Any]:
     """
     global _CACHED_CONFIG, _LAST_CACHE_TIME
     import time
-    
+
     _ensure_table()
     current = get_pipeline_config()
     merged = _deep_merge(current, updates)
-    
+
     # 런타임 유효성 검사
     llm = merged.get("llm", {})
     if llm.get("temperature", 0.2) < 0.0 or llm.get("temperature", 0.2) > 1.5:
         llm["temperature"] = 0.2
     if llm.get("concurrency", 3) < 1 or llm.get("concurrency", 3) > 10:
         llm["concurrency"] = 3
-        
+
     guardrails = merged.get("guardrails", {})
     if guardrails.get("min_korean_chars", 250) < 50:
         guardrails["min_korean_chars"] = 50
@@ -334,7 +353,7 @@ def apply_pipeline_preset(preset_key: str) -> Dict[str, Any]:
     """
     if preset_key not in PRESETS:
         raise ValueError(f"알 수 없는 프리셋 키입니다: {preset_key}")
-        
+
     preset_data = PRESETS[preset_key]
     patch = preset_data.get("config_patch", {})
     return update_pipeline_config(patch)

@@ -28,6 +28,7 @@ cookies.txt
 backend/cookies.txt
 backend/data/cookies.txt
 backend/tmp/env_cookies.txt
+.compass/
 
 # Frontend
 frontend/node_modules/
@@ -52,3 +53,14 @@ apk_output/
 android/.gradle/
 android/app/build/
 android/build/
+
+# Local Archives, Audit Docs & Unused Prototypes
+.archive/
+handover_master/
+CLAUDE_*.md
+NOTION_FINAL_STATUS.txt
+Interactive_Video_Study_Guide_System_사업계획서.md
+Notion_사업계획서_바로가기.html
+marathon_ui_concepts.png
+backend/app/
+backend/tests/
