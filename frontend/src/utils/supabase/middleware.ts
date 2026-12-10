@@ -6,6 +6,20 @@ export async function updateSession(request: NextRequest) {
     request,
   });
 
+  const pathname = request.nextUrl.pathname;
+  const isLoginPage = pathname === '/login';
+  const isAuthCallback = pathname.startsWith('/auth/callback');
+  const isApiRoute = pathname.startsWith('/api/');
+  const isAdminRoute = pathname.startsWith('/admin');
+  const isStaticAsset = pathname === '/manifest.json' || pathname === '/favicon.ico' || pathname.startsWith('/icons/');
+
+  // 백엔드 API 라우트(/api/)는 FastAPI가 인증을 처리하고,
+  // 관리자 페이지(/admin)는 관리자 시크릿으로 인증하며,
+  // PWA manifest.json 및 정적 리소스는 Supabase 조회 없이 즉시 통과
+  if (isApiRoute || isAdminRoute || isStaticAsset) {
+    return supabaseResponse;
+  }
+
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
@@ -20,7 +34,7 @@ export async function updateSession(request: NextRequest) {
         return request.cookies.getAll();
       },
       setAll(cookiesToSet) {
-        cookiesToSet.forEach(({ name, value, options }) =>
+        cookiesToSet.forEach(({ name, value }) =>
           request.cookies.set(name, value)
         );
         supabaseResponse = NextResponse.next({
@@ -31,33 +45,38 @@ export async function updateSession(request: NextRequest) {
         );
       },
     },
+    global: {
+      fetch: (input, init) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 4000);
+        return fetch(input, { ...init, signal: controller.signal }).finally(() =>
+          clearTimeout(timer)
+        );
+      },
+    },
   });
 
   // IMPORTANT: Do not run code between createServerClient and
-  // supabase.auth.getUser(). A simple mistake could make it very hard to debug
-  // issues with users being randomly logged out.
+  // supabase.auth.getUser(). Wrap with a hard timeout so slow/stale Supabase
+  // calls never trigger Vercel 504 MIDDLEWARE_INVOCATION_TIMEOUT.
   let user = null;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
   try {
-    const { data, error } = await supabase.auth.getUser();
-    if (!error && data?.user) {
-      user = data.user;
+    const authResult = await Promise.race([
+      supabase.auth.getUser(),
+      new Promise<null>((resolve) => {
+        timeoutId = setTimeout(() => resolve(null), 4500);
+      }),
+    ]);
+    if (authResult && !authResult.error && authResult.data?.user) {
+      user = authResult.data.user;
     }
   } catch (err) {
     console.error('Failed to get Supabase user in middleware:', err);
-  }
-
-  const pathname = request.nextUrl.pathname;
-  const isLoginPage = pathname === '/login';
-  const isAuthCallback = pathname.startsWith('/auth/callback');
-  const isApiRoute = pathname.startsWith('/api/');
-  const isAdminRoute = pathname.startsWith('/admin');
-  const isStaticAsset = pathname === '/manifest.json' || pathname === '/favicon.ico' || pathname.startsWith('/icons/');
-
-  // 백엔드 API 라우트(/api/)는 FastAPI가 게스트/인증을 처리하고,
-  // 관리자 페이지(/admin)는 서버 환경 변수 기반 관리자 패스코드로 인증하며,
-  // PWA manifest.json 및 정적 리소스는 인증 없이 통과
-  if (isApiRoute || isAdminRoute || isStaticAsset) {
-    return supabaseResponse;
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
   }
 
   // If user is NOT logged in and not accessing public/login pages
