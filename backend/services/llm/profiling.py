@@ -7,6 +7,7 @@ from backend.services.llm.clients import (
     is_gemini_provider,
     safe_gemini_generate_content
 )
+from backend.services.llm.agy_cli import should_use_agy_cli, call_agy_cli
 from backend.config import settings
 
 def _normalize_openai_model(provider: str) -> str:
@@ -31,33 +32,36 @@ def generate_answer(selected_text: str, context: str, question: str, provider: s
     prompt = f"""
     당신은 학습자의 질문에 답하는 1:1 맞춤형 사고 확장 파트너입니다.
     사용자가 문서 학습 중 특정 단어나 문장을 선택하여 질문을 남겼습니다.
-    
-    [전체 문맥 (배경 지식 참고용)]: 
+
+    [전체 문맥 (배경 지식 참고용)]:
     {context}
-    
-    [사용자가 선택한 텍스트 (집중 분석 대상)]: 
+
+    [사용자가 선택한 텍스트 (집중 분석 대상)]:
     "{selected_text}"
-    
-    [사용자의 질문]: 
+
+    [사용자의 질문]:
     {question}
-    
+
     <PERSONA_DIRECTIVE>
     당신은 무미건조한 AI가 아닙니다. 아래의 [학습자 프로필]에 100% 빙의하여 답변하십시오.
-    
+
     [학습자 프로필]
     {learner_profile if learner_profile else "일반적인 성인 학습자"}
-    
+
     1. 어조 강제: 명시된 '원하는 어조'를 철저하게 유지하십시오.
     2. 비유 강제: 이해를 돕기 위해 반드시 프로필의 '주요 관심사'에 빗대어 찰떡같은 비유를 하나 들어주세요.
     3. 눈높이 강제: '학습 목표'와 '연령대/직업'에 맞추어 어휘를 선택하십시오.
     </PERSONA_DIRECTIVE>
-    
+
     지시사항:
     1. 전체 문맥을 요약하지 마세요. 사용자의 질문은 오직 **[사용자가 선택한 텍스트]**에 관한 것입니다.
     2. 선택된 단어/문장의 정의, 역할, 이유 등을 전체 문맥에 비추어 정확하게 설명하세요.
     3. **(중요)** "안녕하세요", "좋은 질문입니다" 같은 인사말이나 불필요한 서론을 절대 쓰지 마세요. 곧바로 답변(본론)부터 시작하세요.
     """
-    
+
+    if should_use_agy_cli(provider):
+        return call_agy_cli(prompt, timeout_sec=90)
+
     model_id = settings.selected_gemini_version or "gemini-3.5-flash-lite"
     if is_gemini_provider(provider):
         try:
@@ -82,7 +86,7 @@ def generate_answer(selected_text: str, context: str, question: str, provider: s
             return response.choices[0].message.content
     else:
         target_model = _normalize_openai_model(provider)
-            
+
         try:
             client = get_openai_client(provider)
             response = client.chat.completions.create(
@@ -133,6 +137,13 @@ def translate_title(
 
     원본 제목: "{title}"{context_snippet}
     """
+    if should_use_agy_cli(provider) and not custom_api_key:
+        try:
+            return call_agy_cli(prompt, timeout_sec=60).strip().strip('"')
+        except Exception as agy_err:
+            print(f"[AGY CLI Title Translation Warning] {agy_err}")
+            return title
+
     model_id = settings.selected_gemini_version or "gemini-3.5-flash-lite"
     try:
         if is_gemini_provider(provider):
@@ -150,7 +161,7 @@ def translate_title(
                 for m in ("google/gemma-4-26b-a4b-it:free", "nex-agi/nex-n2.5-pro:free", "nvidia/nemotron-3.5-lightning:free"):
                     if m not in candidate_models:
                         candidate_models.append(m)
-            
+
             client = get_openai_client(provider, custom_api_key=custom_api_key, custom_base_url=custom_base_url)
             for cur_m in candidate_models:
                 # OpenRouter 무료 모델 분기 (BYOK 시 사용자 클라이언트 유지)
@@ -191,7 +202,7 @@ def extract_image_keyword(title: str, provider: str) -> str:
     You are an expert image researcher. Analyze the following video title and output EXACTLY ONE OR TWO English keywords that best represent its visual theme.
     These keywords will be used to search Unsplash for a high-quality background photo.
     Do not output anything else, no explanations, no quotes. Just the keywords in English.
-    
+
     Video Title: "{title}"
     """
     model_id = settings.selected_gemini_version or "gemini-3.5-flash-lite"
@@ -238,11 +249,11 @@ def profile_content(
     custom_base_url: Optional[str] = None,
 ) -> dict:
     """
-    Analyzes the beginning of the transcript to dynamically profile the content type 
+    Analyzes the beginning of the transcript to dynamically profile the content type
     and recommend optimal generation settings.
     """
     sample_text = context_data[:5000] if len(context_data) > 5000 else context_data
-    
+
     prompt = f"""
     You are an expert AI content profiler. Analyze the following transcript sample and determine its content type, information density, and target audience.
     Based on your analysis, choose the most appropriate settings for generating a study guide.
@@ -262,10 +273,16 @@ def profile_content(
     Transcript Sample:
     {sample_text}
     """
-    
+
     model_id = settings.selected_gemini_version or "gemini-3.5-flash-lite"
     try:
-        if is_gemini_provider(provider):
+        if should_use_agy_cli(provider) and not custom_api_key:
+            raw_text = call_agy_cli(
+                prompt,
+                system_prompt="Output valid JSON only without markdown fences.",
+                timeout_sec=60,
+            ).strip()
+        elif is_gemini_provider(provider):
             client = get_gemini_client(custom_api_key=custom_api_key)
             response = safe_gemini_generate_content(
                 client=client,
@@ -296,14 +313,14 @@ def profile_content(
                     contents=[prompt]
                 )
                 raw_text = response.text.strip()
-            
+
         if raw_text.startswith("```json"):
             raw_text = raw_text[7:]
         if raw_text.startswith("```"):
             raw_text = raw_text[3:]
         if raw_text.endswith("```"):
             raw_text = raw_text[:-3]
-            
+
         return json.loads(raw_text.strip())
     except Exception as e:
         print(f"Profiling failed: {str(e)}")

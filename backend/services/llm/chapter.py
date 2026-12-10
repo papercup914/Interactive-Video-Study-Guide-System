@@ -77,16 +77,16 @@ def slice_transcript_by_timestamps(
 
 
 async def async_generate_chapter_content(
-    section_title: str, 
-    context_data: str, 
-    provider: str, 
-    chunk_index: int, 
-    total_chunks: int, 
-    length_preset: str = "아주 상세하게", 
-    analogy_preset: str = "풍부한 비유", 
-    learner_profile: str = "", 
-    url_hash: str = "", 
-    tutor_persona: dict = None, 
+    section_title: str,
+    context_data: str,
+    provider: str,
+    chunk_index: int,
+    total_chunks: int,
+    length_preset: str = "아주 상세하게",
+    analogy_preset: str = "풍부한 비유",
+    learner_profile: str = "",
+    url_hash: str = "",
+    tutor_persona: dict = None,
     force_refresh: bool = False,
     custom_api_key: Optional[str] = None,
     custom_base_url: Optional[str] = None,
@@ -109,7 +109,7 @@ async def async_generate_chapter_content(
     cache_hash = hashlib.md5(cache_key_raw.encode('utf-8')).hexdigest()
     cache_dir = _get_cache_dir()
     cache_file = os.path.join(cache_dir, f"{cache_hash}.txt")
-    
+
     # N6 / P1-12: pipeline_config의 guardrails 키를 프리셋별로 정합 연결
     is_summary_preset = (length_preset == "핵심 요약")
     default_min_chars = 1000 if is_summary_preset else 1500
@@ -141,20 +141,20 @@ async def async_generate_chapter_content(
                     target_narrative_min = val_cfg["min_narrative_chars"]
     except Exception:
         pass
-    
+
     if not force_refresh and os.path.exists(cache_file):
         try:
             with open(cache_file, "r", encoding="utf-8") as f:
                 cached_content = f.read().strip()
-                
+
             if length_preset == "문서 원본 번역":
                 if len(cached_content) >= 50:
                     return cached_content
             else:
                 sanitized_cache = sanitize_chapter_narrative(cached_content, section_title)
                 is_valid, reason = validate_chapter_narrative(
-                    sanitized_cache, 
-                    min_chars=target_min_chars, 
+                    sanitized_cache,
+                    min_chars=target_min_chars,
                     min_narrative_chars=target_narrative_min
                 )
                 if is_valid:
@@ -197,11 +197,11 @@ async def async_generate_chapter_content(
 
     if length_preset == "문서 원본 번역":
         system_prompt = f"""
-        당신은 전문 번역가입니다. 
+        당신은 전문 번역가입니다.
         제공된 원본 문서(마크다운 형태)에서 챕터 제목 '{section_title}' 부분에 해당하는 내용(하위 섹션 포함)을 추출한 뒤,
         그 내용을 완벽하게 한국어로 1:1 번역하여 출력하세요.
-        
-        [매우 중요] 
+
+        [매우 중요]
         - 문서에 포함된 표(Table) 형태나 마크다운 이미지 태그(예: `![caption](url)`)는 절대 수정하거나 삭제하지 말고 제자리에 그대로 유지하십시오.
         - 내용을 임의로 요약하거나 가르치는 듯한 말투를 쓰지 마십시오. 오직 원문을 한국어로 직역(Professional Translation)만 하십시오.
         - 만약 '{section_title}'이 "전체 문서"라면 제공된 원본 전체를 처음부터 끝까지 빠짐없이 번역하십시오.
@@ -214,27 +214,27 @@ async def async_generate_chapter_content(
             length_instruction = "핵심 내용과 원리, 구체적 예시를 충실히 담아 최소 1,500자 이상의 친절하고 상세한 서술형 본문으로 작성하십시오."
         else:
             length_instruction = "절대 내용을 축약하지 말고, 초보자도 완전히 이해할 수 있도록 원리, 배경, 비유, 세부 메커니즘을 최소 2,000자 이상으로 매우 상세하고 깊이 있게 풀어서 작성하십시오."
-    
+
         if analogy_preset == "비유 없이 담백하게":
             analogy_instruction = "비유를 배제하고 전문 용어를 살려 담백하고 객관적으로 설명하십시오."
         elif analogy_preset == "적절한 비유 추가":
             analogy_instruction = "이해하기 어려운 개념이 나올 때마다 직관적인 비유를 추가하십시오."
         else:
             analogy_instruction = "어려운 기술 용어나 복잡한 개념이 등장할 때마다 일상적인 비유(요리, 식당, 교통 등)를 적극적으로 활용하여 설명하십시오."
-    
+
         tutor_directive = ""
         if tutor_persona:
             tutor_role = tutor_persona.get("role", "전문 튜터")
             tutor_tone = tutor_persona.get("tone", "친절하고 명확하게")
             tutor_focus = tutor_persona.get("focus_areas", "핵심 내용 설명")
-            
+
             tutor_directive = f"""
             [AI 튜터 페르소나 (강제 적용)]
             역할(Role): {tutor_role}
             어조(Tone): {tutor_tone}
             집중 영역(Focus Areas): {tutor_focus}
-            
-            지시사항: 당신은 위 역할을 수행하는 전문가입니다. 본문 전체의 문체와 내용 전개를 이 '어조'와 '집중 영역'에 완벽히 맞추십시오. 
+
+            지시사항: 당신은 위 역할을 수행하는 전문가입니다. 본문 전체의 문체와 내용 전개를 이 '어조'와 '집중 영역'에 완벽히 맞추십시오.
             단, 어떤 페르소나이든 **인사말(예: 안녕하세요, 반갑습니다, 제 이름은~)은 절대 엄격히 금지**됩니다. 본론으로 바로 들어가십시오.
             """
         else:
@@ -261,7 +261,7 @@ async def async_generate_chapter_content(
             f"- [메타 텍스트 금지]: '[파트 1...]', '[파트 2...]' 같은 안내용 텍스트를 절대 출력하지 마십시오.\n"
             f"- 절대로 XML 태그나 JSON으로 바로 시작하지 마십시오. 반드시 마크다운 대제목(## {section_title})과 핵심 문제 제기 본문부터 시작하십시오!"
         )
-    
+
     base_system_prompt = system_prompt
     base_user_instruction = user_instruction
     current_system_prompt = base_system_prompt
@@ -389,7 +389,7 @@ async def async_generate_chapter_content(
         used_heuristic = True
         print(f"[Heuristic Chapter Fallback] Generating robust heuristic narrative for '{section_title}'...")
         snippet = chunked_context if isinstance(chunked_context, str) and not chunked_context.startswith("GEMINI_FILE_URI::") else ""
-        
+
         # 웹페이지 스크랩 찌꺼기, 유튜브 UI 및 메타데이터 잡음 필터링 패턴
         junk_patterns = [
             r"%[0-9a-fA-F]{2}",  # URL encoding artifacts (%2C, %2F 등)
@@ -419,16 +419,16 @@ async def async_generate_chapter_content(
             if len(words) < 4:
                 continue
             clean_sentences.append(line_str)
-        
+
         clean_title = re.sub(r'\(.*?\)', '', section_title).strip() or section_title
         clean_title = re.sub(r'^[0-9]+[\.\s\-]+', '', clean_title).strip() or clean_title
-        
+
         # 가드레일: 한국어 문장만 채택하여 영문 에러 메시지나 날것의 영어 원문이 노출되는 것을 완벽 방지
         korean_sentences = [
-            s for s in clean_sentences 
+            s for s in clean_sentences
             if len(re.findall(r'[가-힣]', s)) >= 10
         ]
-        
+
         if korean_sentences and len(korean_sentences) >= 2:
             extracted_body = "\n\n".join(korean_sentences[:6])
         else:
@@ -438,7 +438,7 @@ async def async_generate_chapter_content(
                 f"이를 통해 표면적인 현상 너머에 자리 잡은 근본적인 원인을 조망할 수 있습니다.\n\n"
                 f"둘째, 현실에서 마주하는 다양한 변수와 도전 과제를 선제적으로 고려하여, 보다 유연하고 실질적인 해결 방안을 모색합니다."
             )
-        
+
         # 불필요한 접두어(도입:, 실전 적용: 등) 및 끝자리 물음표 정제
         topic_phrase = re.sub(r'^(?:도입|개요|실전\s*(?:적용|제언)|핵심\s*(?:요약|정리|분석)|최종\s*점검|안정성\s*확보|종합\s*고찰)\s*[:：\-]\s*', '', clean_title).strip()
         topic_phrase = re.sub(r'[?\.]$', '', topic_phrase).strip() or clean_title
@@ -474,6 +474,14 @@ async def async_generate_chapter_content(
         )
 
     async def _call_api_async():
+        from backend.services.llm.agy_cli import should_use_agy_cli, async_call_agy_cli
+        if should_use_agy_cli(provider) and not custom_api_key:
+            return await async_call_agy_cli(
+                current_user_instruction,
+                system_prompt=current_system_prompt,
+                timeout_sec=110,
+            )
+
         if is_gemini_provider(provider):
             try:
                 return await _call_gemini_async()
@@ -495,15 +503,17 @@ async def async_generate_chapter_content(
                     print(f"[Harness Error] Both OpenAI and Gemini chapter generation failed: {e2}. Triggering Heuristic Fallback.")
                     return _build_heuristic_chapter()
 
+    from backend.services.llm.agy_cli import should_use_agy_cli
+    call_timeout = 125.0 if (should_use_agy_cli(provider) and not custom_api_key) else 55.0
     try:
         # P1-09: 완전 비동기 코루틴 실행 (타임아웃 시 스레드 풀 점유 없이 실제 취소)
-        result = await asyncio.wait_for(_call_api_async(), timeout=55.0)
+        result = await asyncio.wait_for(_call_api_async(), timeout=call_timeout)
     except Exception as wait_err:
         print(f"[LLM Wait Exception/Timeout] Chapter '{section_title}' timed out or failed ({wait_err}). Generating robust heuristic chapter...")
         result = _build_heuristic_chapter()
 
     result = sanitize_chapter_narrative(result, section_title)
-    
+
     # P1-09: 단일 검증 재시도 루프 (최대 2회)
     max_validation_attempts = 2
     for attempt in range(max_validation_attempts):
@@ -511,14 +521,14 @@ async def async_generate_chapter_content(
             break
         if not result:
             result = ""
-            
+
         if length_preset == "문서 원본 번역":
             if len(result.strip()) >= 50:
                 break
         else:
             is_valid, reason = validate_chapter_narrative(
-                result, 
-                min_chars=target_min_chars, 
+                result,
+                min_chars=target_min_chars,
                 min_narrative_chars=target_narrative_min
             )
             # P1-06 / F-3: Gemini URI 경로에서도 별도 전달된 source_text를 포함해 한국어 원문 근거 검증 수행
@@ -546,9 +556,9 @@ async def async_generate_chapter_content(
                     )
             if is_valid:
                 break
-                
+
             print(f"[Narrative Validation Warning] Chapter '{section_title}' failed validation (attempt {attempt+1}/{max_validation_attempts}): {reason}. Retrying with reinforced narrative directive...")
-            
+
             korean_extra = ""
             if "한국어" in reason:
                 korean_extra = (
@@ -556,7 +566,7 @@ async def async_generate_chapter_content(
                     "지금 즉시 본문의 모든 설명과 문장을 100% 유창하고 자연스러운 한국어로 번역 및 해설하여 작성하십시오!\n"
                     "고유 기술 명칭(예: Docker, API, PromptQL 등) 외에 영문 문장이 단 하나라도 포함되어서는 안 됩니다!\n"
                 )
-            
+
             escalation = (
                 f"\n\n[🚨 치명적 오류 수정 지시: 지침 위반 ({reason})]\n"
                 f"{korean_extra}"
@@ -637,8 +647,8 @@ async def async_generate_chapter_content(
                 f.write(result)
     else:
         is_valid, reason = validate_chapter_narrative(
-            result, 
-            min_chars=target_min_chars, 
+            result,
+            min_chars=target_min_chars,
             min_narrative_chars=target_narrative_min
         )
         # F-3: 최종 캐시 저장 직전에도 원문 근거 중첩률 재확인 — 미달 시 캐시 저장 금지 및 경고 마커 부착
@@ -674,5 +684,5 @@ async def async_generate_chapter_content(
             print(f"[Cache Reject] Chapter '{section_title}' output not cached: {reason}")
             if low_grounding:
                 return f"<!-- studyguide:low_grounding -->\n{result}"
-        
+
     return result

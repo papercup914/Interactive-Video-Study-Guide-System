@@ -51,6 +51,13 @@ from backend.services.llm.profiling import (
     profile_content
 )
 
+from backend.services.llm.agy_cli import (
+    should_use_agy_cli,
+    is_agy_cli_provider,
+    call_agy_cli,
+    async_call_agy_cli,
+)
+
 __all__ = [
     "safe_gemini_generate_content",
     "async_safe_gemini_generate_content",

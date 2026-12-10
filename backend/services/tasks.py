@@ -32,7 +32,7 @@ def clean_youtube_scraped_text(text: str) -> str:
         return ""
     lines = text.splitlines()
     clean_lines = []
-    
+
     stop_patterns = [
         r"## Transcript",
         r"NaN / NaN",
@@ -40,7 +40,7 @@ def clean_youtube_scraped_text(text: str) -> str:
         r"\[!\[Image \d+\]\(https://i\.ytimg\.com/"
     ]
     stop_regex = re.compile("|".join(stop_patterns), re.IGNORECASE)
-    
+
     junk_line_patterns = [
         r"^Back \[!\[Image",
         r"^Skip navigation",
@@ -63,20 +63,20 @@ def clean_youtube_scraped_text(text: str) -> str:
         r"^Transcript$"
     ]
     junk_line_regex = re.compile("|".join(junk_line_patterns), re.IGNORECASE)
-    
+
     for line in lines:
         line_strip = line.strip()
         if not line_strip:
             continue
-            
+
         if stop_regex.search(line_strip):
             break
-            
+
         if junk_line_regex.search(line_strip):
             continue
-            
+
         clean_lines.append(line_strip)
-        
+
     cleaned = "\n".join(clean_lines).strip()
     return cleaned if len(cleaned) > 100 else text
 
@@ -109,12 +109,12 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
     from backend.services.video import download_audio, get_youtube_transcript, get_url_hash, get_video_metadata
     from backend.services.llm import process_audio, generate_outline, async_generate_chapter_content, profile_content, translate_title, is_gemini_provider, validate_chapter_narrative
     from backend.services.source import extract_text_from_pdf, extract_text_from_web
-    
+
     start_time = time.time()
     video_duration = 0
     try:
         loop = asyncio.get_event_loop()
-        
+
         # request_data is a dict because Celery JSON-serializes kwargs
         url = request_data.get("url", "")
         provider = request_data.get("provider", "")
@@ -126,23 +126,23 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
         force_refresh = request_data.get("force_refresh", False)
         custom_api_key = request_data.get("custom_api_key") or None
         custom_base_url = request_data.get("custom_base_url") or None
-        
+
         is_document = False
         raw_title = ""
         transcript = ""
         video_chapters = None
         video_duration = 0
-        
+
         if file_paths and len(file_paths) > 0:
             is_document = True
             combined_transcript = ""
             raw_title = ""
-            
+
             for i, path in enumerate(file_paths):
                 current_title = os.path.basename(path)
                 if current_title.startswith(f"{job_id}_"):
                     current_title = current_title[len(f"{job_id}_"):]
-                
+
                 pct = 10 + int(((i + 1) / len(file_paths)) * 12)
                 await asyncio.to_thread(
                     update_job_status,
@@ -150,7 +150,7 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                     "transcribing",
                     make_progress_payload(1, 4, "문서 및 텍스트 추출", pct, f"[{i+1}/{len(file_paths)}] {current_title} 텍스트 추출 중..."),
                 )
-                
+
                 if pdf_parsing_method == "option_c" and not custom_base_url:
                     provider = "Google Gemini"
                     from backend.services.source import upload_pdf_to_gemini
@@ -160,11 +160,11 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                     text = await loop.run_in_executor(None, extract_text_with_pymupdf4llm, path)
                 else:
                     text = await loop.run_in_executor(None, extract_text_from_pdf, path)
-                
+
                 combined_transcript += f"\n\n# Document {i+1}: {current_title}\n\n" + text
                 if i == 0:
                     raw_title = current_title
-            
+
             transcript = combined_transcript
             url_hash = job_id
             if len(file_paths) > 1:
@@ -187,7 +187,7 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                 raw_title = metadata["title"]
                 video_duration = metadata.get("duration", 0)
                 video_chapters = metadata.get("chapters")
-            
+
             if not raw_title or raw_title in ("제목 알 수 없음", "유튜브 학습 가이드"):
                 try:
                     import requests
@@ -217,7 +217,7 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                 make_progress_payload(1, 4, "자막 및 음성 추출", 15, "유튜브 자막 추출 중..."),
             )
             transcript = await loop.run_in_executor(None, get_youtube_transcript, canonical_url)
-            
+
             # 3. 자막이 없는 경우 오디오 다운로드 후 AI 음성 인식(Whisper/Gemini) 실행
             if not transcript or len(transcript.strip()) < 50:
                 await asyncio.to_thread(
@@ -258,18 +258,18 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                         if is_junk or len(jina_text.strip()) < 300:
                             print(f"[Tasks] Jina Reader returned invalid YouTube page junk ({len(jina_text)} chars). Rejecting.")
                             raise ValueError(f"유튜브 영상의 자막 및 오디오를 가져올 수 없습니다 ({audio_err}).")
-                        
+
                         # 유튜브 웹페이지 메타데이터 잡음(조회수, UI 버튼, 추천 영상 등) 정제
                         cleaned_jina = clean_youtube_scraped_text(jina_text)
                         transcript = cleaned_jina if len(cleaned_jina) >= 300 else jina_text
-                        
+
                         # 공식 챕터 정보가 없는 경우 Jina 스크랩 텍스트에서 타임스탬프 챕터 복원
                         if not video_chapters:
                             scraped_ch = extract_chapters_from_scraped_text(jina_text)
                             if scraped_ch:
                                 video_chapters = scraped_ch
                                 print(f"[Tasks] Jina 스크랩 텍스트에서 {len(video_chapters)}개의 타임스탬프 챕터 추출 성공!")
-                                
+
                         if not raw_title or raw_title == "제목 알 수 없음" or raw_title == "유튜브 학습 가이드":
                             raw_title = jina_title
                     except Exception as jina_err:
@@ -286,7 +286,7 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
             import hashlib
             url_hash = hashlib.md5(url.encode()).hexdigest()
             is_document = True
-            
+
         tutor_persona = None
         profile_result = {}
         # P1-10: PDF/웹 문서 입력 시에도 사용자가 선택한 프리셋을 존중 (명시적으로 "문서 원본 번역"을 선택한 경우에만 번역 모드)
@@ -304,20 +304,21 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                 custom_api_key=custom_api_key,
                 custom_base_url=custom_base_url,
             ) or {}
-            
+
             if length_preset == "Auto":
                 length_preset = profile_result.get("length_preset", "적당한 설명")
             if analogy_preset == "Auto":
                 analogy_preset = profile_result.get("analogy_preset", "적절한 비유 추가")
-            
+
             tutor_persona = profile_result.get("tutor_persona")
             # Currently we can't easily update the in-memory job dict safely across processes without the DB
             # We'll rely on the final save_study_guide
-            
+
         master_summary = transcript
-        
-        # 앱 토큰 절감 방안: Gemini Context Caching 도입 (BYOK custom_base_url 요청 시 Google Files API 업로드 생략)
-        if is_gemini_provider(provider) and not custom_base_url:
+
+        # 앱 토큰 절감 방안: Gemini Context Caching 도입 (BYOK custom_base_url 및 로컬 agy-cli 모드 시 업로드 생략)
+        from backend.services.llm.agy_cli import should_use_agy_cli
+        if is_gemini_provider(provider) and not custom_base_url and not should_use_agy_cli(provider):
             from backend.services.llm import get_gemini_client
             try:
                 await asyncio.to_thread(
@@ -332,20 +333,20 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                     with open(path, "w", encoding="utf-8") as f:
                         f.write(content)
                 await asyncio.to_thread(_write_transcript_file, txt_path, master_summary)
-                
+
                 client = get_gemini_client(custom_api_key=custom_api_key)
                 uploaded_file = await asyncio.to_thread(client.files.upload, file=txt_path)
-                
+
                 # ACTIVE 상태가 될 때까지 폴링 대기
                 while uploaded_file.state.name == "PROCESSING":
                     await asyncio.sleep(2)
                     uploaded_file = await asyncio.to_thread(client.files.get, name=uploaded_file.name)
-                    
+
                 if uploaded_file.state.name == "ACTIVE":
                     master_summary = f"GEMINI_FILE_URI::{uploaded_file.name}"
             except Exception as e:
                 print(f"Failed to upload transcript for Context Caching: {e}")
-            
+
         # 1. 목차 생성 전, 영문 원제인 경우 한국어로 사전 번역 수행 (자연스러운 한국어 목차 및 챕터 일관성 보장)
         translated_title = raw_title
         if not file_paths and raw_title:
@@ -377,19 +378,19 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
             make_progress_payload(2, 4, "제목 번역 및 목차 설계", 38, "핵심 챕터 목차 구조 설계 중..."),
         )
         sections = await loop.run_in_executor(
-            None, 
-            generate_outline, 
-            master_summary, 
-            provider, 
-            url_hash, 
-            length_preset, 
-            force_refresh, 
+            None,
+            generate_outline,
+            master_summary,
+            provider,
+            url_hash,
+            length_preset,
+            force_refresh,
             video_chapters,
             custom_api_key,
             custom_base_url,
             translated_title
         )
-        
+
         # 2중 안전 가드레일: 목차 제목에 괄호나 잡음이 남아있을 경우 완전 소거
         cleaned_sections = []
         for s in sections:
@@ -398,34 +399,34 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                 cleaned_sections.append(cs)
         if cleaned_sections:
             sections = cleaned_sections
-            
+
         document = {}
         total_sections = len(sections)
-        
+
         completed_chapters = {}
         if not force_refresh:
             completed_chapters = await asyncio.to_thread(get_completed_chapters, job_id)
-        
+
         concurrency_limit = int(os.getenv("CHAPTER_GENERATION_CONCURRENCY", "3"))
         semaphore = asyncio.Semaphore(concurrency_limit)
-        
+
         async def process_section(idx: int, section_title: str):
             async with semaphore:
                 job = await asyncio.to_thread(get_job, job_id)
                 if job and job.get("status") == "cancelled":
                     return
-                
+
                 cp_min_chars = 1000 if length_preset == "핵심 요약" else 1500
                 cp_min_narrative = 800 if length_preset == "핵심 요약" else 1200
-                
+
                 if section_title in completed_chapters:
                     cached_cp = completed_chapters[section_title]
                     if length_preset == "문서 원본 번역":
                         is_valid = bool(cached_cp and len(cached_cp.strip()) >= 50)
                     else:
                         is_valid, _ = validate_chapter_narrative(
-                            cached_cp, 
-                            min_chars=cp_min_chars, 
+                            cached_cp,
+                            min_chars=cp_min_chars,
                             min_narrative_chars=cp_min_narrative
                         )
                     if is_valid:
@@ -481,7 +482,7 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                                 ch_end_sec = float(raw_next)
 
                 content = await async_generate_chapter_content(
-                    section_title, master_summary, provider, idx, total_sections, 
+                    section_title, master_summary, provider, idx, total_sections,
                     length_preset, analogy_preset, learner_profile, url_hash,
                     tutor_persona, force_refresh,
                     custom_api_key=custom_api_key,
@@ -519,10 +520,10 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                         total_chapters=total_sections
                     )
                 )
-                
+
         tasks = [process_section(i, section) for i, section in enumerate(sections)]
         results = await asyncio.gather(*tasks, return_exceptions=True)
-        
+
         chapter_metadata = {}
         fallback_marker = "<!-- studyguide:fallback -->"
         low_grounding_marker = "<!-- studyguide:low_grounding -->"
@@ -546,7 +547,7 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                 snippet = master_summary if isinstance(master_summary, str) and not master_summary.startswith("GEMINI_FILE_URI::") else ""
                 clean_lines = [l.strip() for l in snippet.split("\n") if len(l.strip()) > 20 and not l.strip().startswith(("#", "[", "http"))]
                 fallback_body = "\n\n".join(clean_lines[:6]) if clean_lines else f"다루고자 하는 핵심 개념과 주요 학습 내용을 체계적으로 다룹니다."
-                
+
                 clean_t = re.sub(r'\(.*?\)', '', section_title).strip() or section_title
                 clean_t = re.sub(r'^[0-9]+[\.\s\-]+', '', clean_t).strip() or clean_t
                 topic_phrase = re.sub(r'^(?:도입|개요|실전\s*(?:적용|제언)|핵심\s*(?:요약|정리|분석)|최종\s*점검|안정성\s*확보|종합\s*고찰)\s*[:：\-]\s*', '', clean_t).strip()
@@ -572,20 +573,20 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                 }
             else:
                 chapter_metadata[section_title] = {"status": "ok"}
-        
+
         job = await asyncio.to_thread(get_job, job_id)
         if job and job.get("status") == "cancelled":
             print(f"Job {job_id} cancelled.")
             return
-        
+
         # 이미 목차 생성 전 사전 번역된 translated_title 사용
         if not translated_title:
             translated_title = raw_title
-        
+
         await asyncio.to_thread(
             update_job_status,
-            job_id, 
-            "generating_chapters", 
+            job_id,
+            "generating_chapters",
             make_progress_payload(
                 step_index=4,
                 total_steps=4,
@@ -599,17 +600,17 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
 
         # Job complete
         await asyncio.to_thread(finish_job, job_id, document, url, translated_title)
-        
+
         generation_time_sec = int(time.time() - start_time)
         pm = profile_result.get("profile_message", "")
         await asyncio.to_thread(
             save_study_guide,
-            job_id, url, translated_title, "", provider, document, learner_profile, pm, 
+            job_id, url, translated_title, "", provider, document, learner_profile, pm,
             generation_time_sec, length_preset, analogy_preset, str(video_duration),
             user_id=request_data.get("user_id"),
             chapter_metadata=chapter_metadata,
         )
-        
+
     except Exception as e:
         error_msg = f"{str(e)}\n{traceback.format_exc()}"
         print(f"Job {job_id} failed with error: {error_msg}")
@@ -626,6 +627,3 @@ async def async_generate_guide(job_id: str, request_data: dict, file_paths: list
                         os.remove(fp)
                 except Exception as rm_err:
                     print(f"[Cleanup Warning] Failed to remove temp file {fp}: {rm_err}")
-
-
-

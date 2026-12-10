@@ -48,16 +48,17 @@ async def chat(
     try:
         qa_test_mode = req.headers.get("x-qa-test-mode", "false").lower() == "true"
         correlation_id = req.headers.get("x-correlation-id", "unknown")
-        
+
         if qa_test_mode:
             print(f"[QA TEST MODE] DB Save bypassed. Correlation-ID: {correlation_id}")
 
+        from backend.services.llm.agy_cli import should_use_agy_cli, async_call_agy_cli
+        use_agy_cli = should_use_agy_cli()
+
         api_key = os.getenv("GEMINI_API_KEY")
-        if not api_key or api_key == "여기에_GEMINI_API_키를_입력하세요":
+        if not use_agy_cli and (not api_key or api_key == "여기에_GEMINI_API_키를_입력하세요"):
             raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not configured.")
-            
-        client = genai.Client(api_key=api_key)
-        
+
         system_instruction = f"""당신은 학습자의 깊은 이해를 돕기 위해 소크라테스식 문답법을 사용하는 친절한 튜터입니다.
 아래 제공된 [학습 내용 원문]을 바탕으로 학생과 토론하세요.
 답변은 친절하고 격려하는 어조를 유지하며, 정답을 바로 알려주기보다는 힌트를 주어 학생이 스스로 생각할 수 있도록 유도하세요.
@@ -67,13 +68,18 @@ async def chat(
 {request.section_content}"""
 
         prompt = system_instruction + "\n\n[대화 기록]\n"
-        
+
         for msg in request.history:
             role_name = "학생" if msg.role == "user" else "튜터"
             prompt += f"{role_name}: {msg.content}\n"
-            
+
         prompt += f"\n학생: {request.message}\n튜터:"
 
+        if use_agy_cli:
+            reply_text = await async_call_agy_cli(prompt, timeout_sec=90)
+            return {"reply": reply_text.strip()}
+
+        client = genai.Client(api_key=api_key)
         from backend.services.llm import safe_gemini_generate_content
         # P1-05: 동기 Gemini SDK 및 429 재시도 sleep이 FastAPI 이벤트 루프를 막지 않도록 스레드풀 실행
         response = await asyncio.to_thread(
@@ -82,12 +88,12 @@ async def chat(
             model=os.getenv("SELECTED_GEMINI_VERSION", "gemini-3.6-flash"),
             contents=prompt,
         )
-        
+
         try:
             reply_text = response.text.strip()
         except ValueError:
             reply_text = "응답이 유해성 필터 등에 의해 차단되었습니다."
-            
+
         return {"reply": reply_text}
     except Exception as e:
         print("Error in discussion chat:", e)
@@ -128,8 +134,11 @@ async def evaluate_feynman_explanation(
             detail="조금 더 구체적인 설명을 입력해 주세요.",
         )
 
+    from backend.services.llm.agy_cli import should_use_agy_cli, async_call_agy_cli
+    use_agy_cli = should_use_agy_cli()
+
     api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key or api_key == "여기에_GEMINI_API_키를_입력하세요":
+    if not use_agy_cli and (not api_key or api_key == "여기에_GEMINI_API_키를_입력하세요"):
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not configured.")
 
     prompt = f"""당신은 파인만 기법 기반 학습 코치입니다.
@@ -157,6 +166,23 @@ async def evaluate_feynman_explanation(
 """
 
     try:
+        if use_agy_cli:
+            agy_prompt = (
+                f"{prompt}\n\n"
+                "반드시 다른 설명이나 코드펜스 없이 아래 키를 가진 JSON 객체만 출력하세요:\n"
+                '{"correct_points": [], "missing_key_ideas": [], "misconceptions": [], '
+                '"next_question": "", "mastery": "needs_work|partial|solid", "feedback_summary": ""}'
+            )
+            raw_text = (await async_call_agy_cli(agy_prompt, timeout_sec=90)).strip()
+            if raw_text.startswith("```json"):
+                raw_text = raw_text[7:]
+            if raw_text.startswith("```"):
+                raw_text = raw_text[3:]
+            if raw_text.endswith("```"):
+                raw_text = raw_text[:-3]
+            parsed = json.loads(raw_text.strip())
+            return FeynmanVerdict(**parsed)
+
         client = genai.Client(api_key=api_key)
         from backend.services.llm import safe_gemini_generate_content
 

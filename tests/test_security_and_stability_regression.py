@@ -1217,8 +1217,42 @@ def test_f4_worker_queue_skips_failed_job_after_semaphore_wait():
     asyncio.run(_run_check())
 
 
+def test_agy_cli_local_only_guard_and_routing(monkeypatch):
+    """로컬 테스트 전용 agy CLI 어댑터가 운영 환경에서 절대 실행되지 않고, 로컬 개발 환경에서만 라우팅되는지 검증"""
+    from backend.services.llm.agy_cli import (
+        should_use_agy_cli,
+        call_agy_cli,
+        _compose_prompt,
+        _MAX_CLI_PROMPT_CHARS,
+    )
 
+    # 1. 운영 환경에서는 LOCAL_USE_AGY_CLI=true 또는 provider='agy-cli'여도 무조건 차단
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("LOCAL_USE_AGY_CLI", "true")
+    assert should_use_agy_cli("agy-cli") is False
+    assert should_use_agy_cli("Google Gemini") is False
+    with pytest.raises(RuntimeError):
+        call_agy_cli("hello")
 
+    # 2. 로컬 개발 환경에서는 환경변수 토글 또는 명시적 provider로 활성화
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("LOCAL_USE_AGY_CLI", "true")
+    assert should_use_agy_cli("Google Gemini") is True
 
+    monkeypatch.setenv("LOCAL_USE_AGY_CLI", "false")
+    assert should_use_agy_cli("Google Gemini") is False
+    assert should_use_agy_cli("agy-cli") is True
 
+    # 3. 대용량 프롬프트도 Windows CLI 길이 제한 안전 범위 이내로 절단
+    huge = _compose_prompt("가" * 50000, system_prompt="시스템 지침")
+    assert len(huge) <= _MAX_CLI_PROMPT_CHARS + 200
 
+    # 4. Windows SelectorEventLoop 등에서 create_subprocess_exec가 NotImplementedError를 던져도
+    #    asyncio.to_thread(call_agy_cli, ...)로 안전 폴백
+    from backend.services.llm.agy_cli import async_call_agy_cli
+
+    with patch("asyncio.create_subprocess_exec", side_effect=NotImplementedError), \
+         patch("backend.services.llm.agy_cli.call_agy_cli", return_value="fallback-ok") as mock_sync:
+        out = asyncio.run(async_call_agy_cli("테스트 프롬프트", system_prompt="시스템", timeout_sec=30))
+        assert out == "fallback-ok"
+        mock_sync.assert_called_once_with("테스트 프롬프트", "시스템", None, 30, None)
